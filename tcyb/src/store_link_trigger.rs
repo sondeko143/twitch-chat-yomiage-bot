@@ -2,8 +2,9 @@
 //!
 //! 配信開始（`stream.online` の `type` が `live`）と、配信中のカテゴリ変更
 //! （`channel.update` のカテゴリ ID が直前と違う）で、そのカテゴリのストア URL を
-//! 投稿してピン留めする。URL が無いカテゴリへ移ったら、この機能が前にピン留めした
-//! メッセージのピンを外す。
+//! 投稿してピン留めする。URL が無いカテゴリへ移ったとき、および新しいカテゴリの
+//! 解決・投稿・ピン留めに失敗したときは、この機能が前にピン留めしたメッセージの
+//! ピンを外す（前のゲームのリンクを残さない）。
 //!
 //! 処理は EventSub の受信ループとは別タスクで、通知を 1 件ずつ順に処理する
 //! （遅い IGDB 応答で読み上げを待たせない）。失敗は `warn` に出して次の通知へ進む。
@@ -102,7 +103,11 @@ impl Trigger {
                     Err(e) => warn!("ストアリンク: 配信開始時のカテゴリを引けなかった: {e:#}"),
                 }
             }
-            "stream.offline" => self.live = false,
+            "stream.offline" => {
+                self.live = false;
+                // ピンは配信終了で Twitch が外すので、次の配信へ持ち越さない
+                self.pinned = None;
+            }
             "channel.update" => {
                 let (Some(id), Some(name)) = (
                     event["category_id"].as_str(),
@@ -126,46 +131,56 @@ impl Trigger {
         }
     }
 
-    /// カテゴリの URL を投稿してピン留めする。URL が無ければ前のピンを外す。
+    /// カテゴリの URL を投稿してピン留めする。URL が無いとき、および解決・投稿・
+    /// ピン留めのどこかで失敗したときは、前のゲームのリンクを残さないよう前のピンを外す。
     async fn publish<A: StoreLinkActions>(&mut self, actions: &A, category: &Category) {
         let resolved = if category.id.is_empty() {
             Ok(None)
         } else {
             actions.resolve(category).await
         };
-        match resolved {
-            Ok(Some(url)) => {
-                let message_id = match actions.post(&url).await {
-                    Ok(id) => id,
-                    Err(e) => {
-                        warn!("ストアリンク: 投稿に失敗した ({url}): {e:#}");
-                        return;
-                    }
-                };
-                match actions.pin(&message_id).await {
-                    Ok(()) => {
-                        info!(
-                            "ストアリンク: {} のリンクをピン留めした: {url}",
-                            category.name
-                        );
-                        self.pinned = Some(message_id);
-                    }
-                    Err(e) => warn!("ストアリンク: ピン留めに失敗した ({url}): {e:#}"),
-                }
+        let url = match resolved {
+            Ok(Some(url)) => url,
+            Ok(None) => return self.unpin_previous(actions).await,
+            Err(e) => {
+                warn!(
+                    "ストアリンク: {} のストア URL を解決できなかった: {e:#}",
+                    category.name
+                );
+                return self.unpin_previous(actions).await;
             }
-            Ok(None) => {
-                let Some(message_id) = self.pinned.take() else {
-                    return;
-                };
-                if let Err(e) = actions.unpin(&message_id).await {
-                    warn!("ストアリンク: ピン外しに失敗した: {e:#}");
-                    self.pinned = Some(message_id);
-                }
+        };
+        let message_id = match actions.post(&url).await {
+            Ok(id) => id,
+            Err(e) => {
+                warn!("ストアリンク: 投稿に失敗した ({url}): {e:#}");
+                return self.unpin_previous(actions).await;
             }
-            Err(e) => warn!(
-                "ストアリンク: {} のストア URL を解決できなかった: {e:#}",
-                category.name
-            ),
+        };
+        match actions.pin(&message_id).await {
+            Ok(()) => {
+                info!(
+                    "ストアリンク: {} のリンクをピン留めした: {url}",
+                    category.name
+                );
+                self.pinned = Some(message_id);
+            }
+            Err(e) => {
+                warn!("ストアリンク: ピン留めに失敗した ({url}): {e:#}");
+                self.unpin_previous(actions).await;
+            }
+        }
+    }
+
+    /// この機能が前にピン留めしたメッセージのピンを外す。外せなければ覚えたままにして、
+    /// 次の機会に再び外す。
+    async fn unpin_previous<A: StoreLinkActions>(&mut self, actions: &A) {
+        let Some(message_id) = self.pinned.take() else {
+            return;
+        };
+        if let Err(e) = actions.unpin(&message_id).await {
+            warn!("ストアリンク: ピン外しに失敗した: {e:#}");
+            self.pinned = Some(message_id);
         }
     }
 }
@@ -671,6 +686,118 @@ mod tests {
         );
     }
 
+    /// 配信が終わると Twitch がピンを外すので、前の配信のピンは覚えておかない。
+    #[tokio::test]
+    async fn stream_offline_forgets_the_pin() {
+        let fake = Fake::new();
+        let mut t = Trigger::start(&fake).await;
+        fake.set_category("B");
+        t.handle(&fake, &online("live")).await;
+        t.handle(&fake, &offline()).await;
+
+        fake.set_category("N");
+        t.handle(&fake, &online("live")).await;
+
+        assert_eq!(
+            fake.calls(),
+            ["resolve:B", "post:https://store/b", "pin:m2", "resolve:N"]
+        );
+    }
+
+    /// 新しいカテゴリの解決に失敗したら、前のゲームのリンクを残さずピンを外す。
+    #[tokio::test]
+    async fn resolve_failure_for_a_new_category_unpins_the_previous_pin() {
+        let fake = Fake::new().live();
+
+        let calls = drive(&fake, &[update("B", "t"), update("X", "t")]).await;
+
+        assert_eq!(
+            calls,
+            [
+                "resolve:B",
+                "post:https://store/b",
+                "pin:m2",
+                "resolve:X",
+                "unpin:m2"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn post_failure_for_a_new_category_unpins_the_previous_pin() {
+        let fake = Fake::new().live();
+        let mut t = Trigger::start(&fake).await;
+        t.handle(&fake, &update("B", "t")).await;
+
+        *fake.fail_post.lock().unwrap() = true;
+        t.handle(&fake, &update("C", "t")).await;
+        *fake.fail_post.lock().unwrap() = false;
+        // 外し済みなので、次の URL 無しカテゴリでは何も外さない
+        t.handle(&fake, &update("N", "t")).await;
+
+        assert_eq!(
+            fake.calls(),
+            [
+                "resolve:B",
+                "post:https://store/b",
+                "pin:m2",
+                "resolve:C",
+                "post:https://store/c",
+                "unpin:m2",
+                "resolve:N",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_failure_for_a_new_category_unpins_the_previous_pin() {
+        let fake = Fake::new().live();
+        let mut t = Trigger::start(&fake).await;
+        t.handle(&fake, &update("B", "t")).await;
+
+        *fake.fail_pin.lock().unwrap() = true;
+        t.handle(&fake, &update("C", "t")).await;
+
+        assert_eq!(
+            fake.calls(),
+            [
+                "resolve:B",
+                "post:https://store/b",
+                "pin:m2",
+                "resolve:C",
+                "post:https://store/c",
+                "pin:m5",
+                "unpin:m2",
+            ]
+        );
+    }
+
+    /// 失敗の後のピン外しにも失敗したら、ピンを覚えたままにして次の機会に再び外す。
+    #[tokio::test]
+    async fn unpin_failure_after_a_failed_publish_keeps_the_pin() {
+        let fake = Fake::new().live();
+        let mut t = Trigger::start(&fake).await;
+        t.handle(&fake, &update("B", "t")).await;
+
+        *fake.fail_unpin.lock().unwrap() = true;
+        t.handle(&fake, &update("X", "t")).await;
+        *fake.fail_unpin.lock().unwrap() = false;
+        t.handle(&fake, &update("N", "t")).await;
+
+        assert_eq!(
+            fake.calls(),
+            [
+                "resolve:B",
+                "post:https://store/b",
+                "pin:m2",
+                "resolve:X",
+                "unpin:m2",
+                "resolve:N",
+                "unpin:m2",
+            ]
+        );
+    }
+
     /// 外せなかったピンは覚えたままにして、次に URL の無いカテゴリへ移ったとき再び外す。
     #[tokio::test]
     async fn unpin_failure_keeps_the_pin_for_the_next_try() {
@@ -782,7 +909,16 @@ mod tests {
         for e in [update("B", "t"), update("C", "t"), update("A", "t")] {
             tx.send(e).unwrap();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // 1 件目の解決に入るまで待つ（固定の sleep だと遅い環境で落ちる）
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while fake.calls().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("1 件目の解決に入るはず");
+        // 関門を開けるまでは、それ以上進まない
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(fake.calls(), ["resolve:B"], "1 件目の解決で止まっている");
 
         gate.add_permits(3);

@@ -3,14 +3,38 @@
 //! 選び方は 対応表（`[[store_link.overrides]]`）→ IGDB の Steam → IGDB の itch.io
 //! → 該当なし。IGDB へは Get Games の `igdb_id` を使ってたどる。
 
-use crate::api::{get_game_igdb_id_from, HTTP_CLIENT, REQUEST_TIMEOUT, TWITCH_GAMES_API_URL};
+use crate::api::{
+    get_game_igdb_id_from, HTTP_CLIENT, REQUEST_TIMEOUT, TWITCH_GAMES_API_URL,
+    TWITCH_OAUTH2_TOKEN_URL,
+};
 use crate::settings::StoreLinkOverride;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const IGDB_GAMES_URL: &str = "https://api.igdb.com/v4/games";
-const TWITCH_OAUTH2_TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";
+
+/// ストア URL の解決の失敗。どの段で失敗したかで、bot のトークン更新の対象かが変わる。
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResolveError {
+    /// Get Games（bot のユーザートークンで呼ぶ）の失敗。
+    #[error("Get Games に失敗した")]
+    Games(#[source] reqwest::Error),
+    /// IGDB（client_credentials トークンで呼ぶ。トークン取得を含む）の失敗。
+    #[error("IGDB の問い合わせに失敗した")]
+    Igdb(#[source] reqwest::Error),
+}
+
+/// bot のトークンで直りうるのは Get Games の 401 だけ。IGDB 側の 401 は
+/// 解決器が自前のトークンを取り直して済ませるので、共有ストアの更新対象にしない。
+impl crate::chat::Unauthorized for ResolveError {
+    fn is_unauthorized(&self) -> bool {
+        match self {
+            Self::Games(e) => e.is_unauthorized(),
+            Self::Igdb(_) => false,
+        }
+    }
+}
 
 /// IGDB `websites` の種別値。出典: <https://api-docs.igdb.com/#website>
 /// （Website Enums: steam = 13, itch = 15）。`category` は deprecated で `type`
@@ -90,7 +114,6 @@ pub(crate) fn select_store_url(websites: &[Website]) -> Option<String> {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
-    #[serde(default)]
     expires_in: u64,
 }
 
@@ -134,7 +157,7 @@ impl StoreLinkResolver {
         category_id: &str,
         category_name: &str,
         access_token: &str,
-    ) -> Result<Option<String>, reqwest::Error> {
+    ) -> Result<Option<String>, ResolveError> {
         if let Some(url) = find_override(&self.overrides, category_id, category_name) {
             return Ok(Some(url.to_string()));
         }
@@ -144,7 +167,8 @@ impl StoreLinkResolver {
             access_token,
             &self.client_id,
         )
-        .await?
+        .await
+        .map_err(ResolveError::Games)?
         else {
             return Ok(None);
         };
@@ -152,7 +176,10 @@ impl StoreLinkResolver {
         if igdb_id.parse::<u64>().is_err() {
             return Ok(None);
         }
-        let websites = self.fetch_websites(&igdb_id).await?;
+        let websites = self
+            .fetch_websites(&igdb_id)
+            .await
+            .map_err(ResolveError::Igdb)?;
         Ok(select_store_url(&websites))
     }
 
@@ -190,19 +217,24 @@ impl StoreLinkResolver {
                 return Ok(t.value.clone());
             }
         }
-        let res: TokenResponse = HTTP_CLIENT
-            .post(&self.endpoints.oauth_token)
-            .timeout(REQUEST_TIMEOUT)
-            .query(&[
-                ("client_id", self.client_id.as_str()),
-                ("grant_type", "client_credentials"),
-                ("client_secret", self.client_secret.as_str()),
-            ])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        // client_secret は本文で送る。エラー文には URL が付くので、念のため URL ごと落とす。
+        let res: TokenResponse = async {
+            HTTP_CLIENT
+                .post(&self.endpoints.oauth_token)
+                .timeout(REQUEST_TIMEOUT)
+                .form(&[
+                    ("client_id", self.client_id.as_str()),
+                    ("grant_type", "client_credentials"),
+                    ("client_secret", self.client_secret.as_str()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+        }
+        .await
+        .map_err(reqwest::Error::without_url)?;
         let lifetime = Duration::from_secs(res.expires_in).saturating_sub(TOKEN_EXPIRY_MARGIN);
         *cache = Some(CachedToken {
             value: res.access_token.clone(),
@@ -215,6 +247,7 @@ impl StoreLinkResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::Unauthorized;
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -599,8 +632,150 @@ mod tests {
         let (base, log) = spawn_server(handler).await;
         let r = resolver(&base, vec![]);
 
-        assert!(r.resolve("1", "G", "bot-tok").await.is_err());
+        let err = r.resolve("1", "G", "bot-tok").await.unwrap_err();
         assert_eq!(count(&log, "/oauth2/"), 2);
         assert_eq!(count(&log, "/igdb/"), 2);
+        // IGDB の 401 は bot のトークンでは直らないので、共有ストアの更新対象にしない。
+        assert!(!err.is_unauthorized(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn get_games_401_counts_as_unauthorized_for_the_bot_token() {
+        let handler: Handler = Arc::new(|_| (401, "{}".to_string()));
+        let (base, _log) = spawn_server(handler).await;
+        let r = resolver(&base, vec![]);
+
+        let err = r.resolve("1", "G", "bot-tok").await.unwrap_err();
+
+        assert!(err.is_unauthorized(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn igdb_non_401_error_is_an_error() {
+        let handler: Handler = Arc::new(|req: &Req| {
+            if req.target.starts_with("/oauth2/token") {
+                return (200, r#"{"access_token":"t","expires_in":3600}"#.to_string());
+            }
+            if req.target.starts_with("/helix/games") {
+                return (200, r#"{"data":[{"igdb_id":"7"}]}"#.to_string());
+            }
+            (400, "{}".to_string())
+        });
+        let (base, log) = spawn_server(handler).await;
+        let r = resolver(&base, vec![]);
+
+        let err = r.resolve("1", "G", "bot-tok").await.unwrap_err();
+
+        assert!(!err.is_unauthorized(), "{err:?}");
+        assert_eq!(count(&log, "/igdb/"), 1, "400 では再試行しない");
+    }
+
+    #[tokio::test]
+    async fn token_response_without_expires_in_is_an_error() {
+        let handler: Handler = Arc::new(|req: &Req| {
+            if req.target.starts_with("/oauth2/token") {
+                return (200, r#"{"access_token":"t"}"#.to_string());
+            }
+            (200, r#"{"data":[{"igdb_id":"7"}]}"#.to_string())
+        });
+        let (base, log) = spawn_server(handler).await;
+        let r = resolver(&base, vec![]);
+
+        assert!(r.resolve("1", "G", "bot-tok").await.is_err());
+        assert_eq!(count(&log, "/igdb/"), 0);
+    }
+
+    /// read-chat の経路（共有ストア越しのトークン更新）でも、IGDB が 401 を返し続けるだけでは
+    /// bot のトークンを更新しない（更新すれば本物の Twitch へ行き、ストアの値が変わる）。
+    #[tokio::test]
+    async fn persistent_igdb_401_does_not_refresh_the_bot_token() {
+        use crate::store_link_trigger::{Category, HelixActions, StoreLinkActions};
+        let handler: Handler = Arc::new(|req: &Req| {
+            if req.target.starts_with("/oauth2/token") {
+                return (200, r#"{"access_token":"t","expires_in":3600}"#.to_string());
+            }
+            if req.target.starts_with("/helix/games") {
+                return (200, r#"{"data":[{"igdb_id":"7"}]}"#.to_string());
+            }
+            (401, "{}".to_string())
+        });
+        let (base, log) = spawn_server(handler).await;
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::save_tokens(dir.path(), "data.json", "old".into(), "refresh".into()).unwrap();
+        let store = Arc::new(tokio::sync::Mutex::new(
+            crate::store::Store::new(dir.path(), "data.json").unwrap(),
+        ));
+        let actions = HelixActions {
+            store: Arc::clone(&store),
+            client_id: "cid".into(),
+            client_secret: "sec".into(),
+            broadcaster_id: "b1".into(),
+            bot_id: "u1".into(),
+            resolver: resolver(&base, vec![]),
+        };
+        let category = Category {
+            id: "1".into(),
+            name: "G".into(),
+        };
+
+        assert!(actions.resolve(&category).await.is_err());
+
+        assert_eq!(count(&log, "/helix/games"), 1, "解決全体をやり直さない");
+        assert_eq!(store.lock().await.access_token(), "old");
+    }
+
+    const SECRET: &str = "s3cr3t-do-not-log";
+
+    /// client_secret はリクエストの本文で送り、URL（ログに出るエラー文に含まれうる）には載せない。
+    #[tokio::test]
+    async fn client_secret_is_sent_in_the_body_not_the_url() {
+        let websites = serde_json::json!([{"id": 1, "url": "https://x.itch.io/g", "category": 15}]);
+        let (base, log) = spawn_server(standard_handler("7", websites, 3600)).await;
+        let r = StoreLinkResolver::with_endpoints(
+            "cid".into(),
+            SECRET.into(),
+            vec![],
+            endpoints(&base),
+        );
+
+        r.resolve("1", "G", "bot-tok").await.unwrap();
+
+        let reqs = log.lock().unwrap().clone();
+        let token = reqs
+            .iter()
+            .find(|r| r.target.starts_with("/oauth2/token"))
+            .unwrap();
+        assert_eq!(token.method, "POST");
+        assert!(!token.target.contains(SECRET), "{}", token.target);
+        assert!(token.body.contains(SECRET), "{}", token.body);
+        assert!(
+            token.body.contains("grant_type=client_credentials"),
+            "{}",
+            token.body
+        );
+        assert!(token.body.contains("client_id=cid"), "{}", token.body);
+    }
+
+    #[tokio::test]
+    async fn token_request_failure_does_not_put_the_secret_in_the_error() {
+        let handler: Handler = Arc::new(|req: &Req| {
+            if req.target.starts_with("/oauth2/token") {
+                return (500, "{}".to_string());
+            }
+            (200, r#"{"data":[{"igdb_id":"7"}]}"#.to_string())
+        });
+        let (base, _log) = spawn_server(handler).await;
+        let r = StoreLinkResolver::with_endpoints(
+            "cid".into(),
+            SECRET.into(),
+            vec![],
+            endpoints(&base),
+        );
+
+        let err = r.resolve("1", "G", "bot-tok").await.unwrap_err();
+
+        let shown = format!("{:#}", anyhow::Error::new(err));
+        assert!(!shown.contains(SECRET), "{shown}");
+        assert!(!shown.contains("/oauth2/token"), "URL ごと落とす: {shown}");
     }
 }

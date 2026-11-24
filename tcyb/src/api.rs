@@ -58,7 +58,8 @@ const TWITCH_FOLLOWED_API_URL: &str =
 const TWITCH_SUB_EVENT_API_URL: &str =
     formatcp!("https://{}/helix/eventsub/subscriptions", TWITCH_API_HOST);
 const TWITCH_ID_HOST: &str = "id.twitch.tv";
-const TWITCH_OAUTH2_TOKEN_URL: &str = formatcp!("https://{}/oauth2/token", TWITCH_ID_HOST);
+pub(crate) const TWITCH_OAUTH2_TOKEN_URL: &str =
+    formatcp!("https://{}/oauth2/token", TWITCH_ID_HOST);
 pub const TWITCH_OAUTH2_AUTHZ_URL: &str = formatcp!("https://{}/oauth2/authorize", TWITCH_ID_HOST);
 
 #[derive(Serialize, Deserialize, Debug)]

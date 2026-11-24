@@ -383,6 +383,20 @@ mod tests {
             .is_none());
     }
 
+    /// 無効なら送り口も作らず、タスクも起動しない（ランタイムの外で呼んでも spawn で落ちない）。
+    #[test]
+    fn store_link_disabled_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::save_tokens(dir.path(), "data.json", "old".into(), "refresh".into()).unwrap();
+        let store: SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(
+            Store::new(dir.path(), "data.json").unwrap(),
+        ));
+        let settings = Settings::default();
+        assert!(!settings.store_link.enabled);
+
+        assert!(start_store_link(&settings, &store, "b1", "u1").is_none());
+    }
+
     #[tokio::test]
     async fn notifications_from_the_sink_are_forwarded_to_the_hub() {
         let hub = FeedHub::new(10);

@@ -427,7 +427,11 @@ url = \"https://example.itch.io/b\"
         scaffold_config(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# [store_link]"), "{text}");
-        assert!(text.contains("# enabled = false"), "{text}");
+        // `# enabled = false` は [monitor] にもあるので、[store_link] の行に固有の説明で確かめる
+        assert!(
+            text.contains("# enabled = false   # true で有効。false（省略時）は購読も投稿もしない"),
+            "{text}"
+        );
         assert!(text.contains("# [[store_link.overrides]]"), "{text}");
     }
 

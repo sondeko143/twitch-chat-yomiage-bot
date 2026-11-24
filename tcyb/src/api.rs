@@ -579,7 +579,7 @@ pub async fn sub_event(
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HelixWriteError {
     #[error("HTTP {0}: スコープ不足、または bot がモデレーターでない")]
-    Forbidden(u16),
+    AuthRejected(u16),
     #[error("HTTP {status}: {body}")]
     Status { status: u16, body: String },
     #[error("メッセージが送られなかった (code={code}, message={message})")]
@@ -594,7 +594,7 @@ pub(crate) enum HelixWriteError {
 /// 403 は更新しても直らないので対象外。
 impl crate::chat::Unauthorized for HelixWriteError {
     fn is_unauthorized(&self) -> bool {
-        matches!(self, Self::Forbidden(401))
+        matches!(self, Self::AuthRejected(401))
     }
 }
 
@@ -605,7 +605,7 @@ async fn check_write_status(res: reqwest::Response) -> Result<reqwest::Response,
         return Ok(res);
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(HelixWriteError::Forbidden(status.as_u16()));
+        return Err(HelixWriteError::AuthRejected(status.as_u16()));
     }
     let body = res.text().await.unwrap_or_default();
     Err(HelixWriteError::Status {
@@ -1108,8 +1108,8 @@ mod tests {
     #[test]
     fn only_401_write_errors_trigger_a_token_refresh() {
         use crate::chat::Unauthorized;
-        assert!(HelixWriteError::Forbidden(401).is_unauthorized());
-        assert!(!HelixWriteError::Forbidden(403).is_unauthorized());
+        assert!(HelixWriteError::AuthRejected(401).is_unauthorized());
+        assert!(!HelixWriteError::AuthRejected(403).is_unauthorized());
         assert!(!HelixWriteError::EmptyResponse.is_unauthorized());
     }
 
@@ -1318,7 +1318,7 @@ mod tests {
             .await
             .unwrap_err();
             assert!(
-                matches!(err, HelixWriteError::Forbidden(c) if c == code),
+                matches!(err, HelixWriteError::AuthRejected(c) if c == code),
                 "{err:?}"
             );
             assert!(err

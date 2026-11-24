@@ -138,6 +138,15 @@ impl StoreLinkResolver {
         overrides: Vec<StoreLinkOverride>,
         endpoints: Endpoints,
     ) -> Self {
+        // url が空の行は空のメッセージを投稿してしまうので、作るときに 1 度だけ警告して捨てる
+        let (overrides, empty): (Vec<_>, Vec<_>) =
+            overrides.into_iter().partition(|o| !o.url.is_empty());
+        for o in &empty {
+            log::warn!(
+                "ストアリンク: url が空の対応表の行を無視する（game = {:?}）",
+                o.game
+            );
+        }
         Self {
             client_id,
             client_secret,
@@ -483,6 +492,29 @@ mod tests {
 
         assert_eq!(got.as_deref(), Some("https://example.com/hades"));
         assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// url が空の行は無視して（空のメッセージを投稿しない）、IGDB から探す。
+    #[tokio::test]
+    async fn override_with_empty_url_is_skipped() {
+        let websites = serde_json::json!([{"id": 1, "url": "https://x.itch.io/g", "category": 15}]);
+        let (base, log) = spawn_server(standard_handler("7", websites, 3600)).await;
+        let r = resolver(
+            &base,
+            vec![ov("Hades", ""), ov("Hades", "https://example.com/hades")],
+        );
+
+        assert_eq!(
+            r.resolve("1", "Hades", "bot-tok").await.unwrap().as_deref(),
+            Some("https://example.com/hades"),
+            "空の行を飛ばして次の行が当たる"
+        );
+        let r = resolver(&base, vec![ov("G", "")]);
+        assert_eq!(
+            r.resolve("1", "G", "bot-tok").await.unwrap().as_deref(),
+            Some("https://x.itch.io/g")
+        );
+        assert_eq!(count(&log, "/helix/games"), 1);
     }
 
     #[tokio::test]

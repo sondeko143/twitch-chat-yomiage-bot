@@ -14,7 +14,9 @@ unmaintained = "workspace"
 # 脆弱性 (vulnerability) は全依存でエラー。unsound は既定スコープ (直接依存のみ) でエラーとなり、
 # 推移的依存の unsound は deny では落ちない (cargo audit の allowed warning にだけ出る)。
 # 誤検知や対応保留中のものは ID を追記して個別に無視する。
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono の保守停止通知（脆弱性ではない）。tcyb の直接依存で安全な更新版が無い。解除トリガ: 通知が取り下げられる／保守が再開される／jiff・time へ置き換える" },
+]
 
 # ---------------------------------------------------------------------------
 # ライセンス監査

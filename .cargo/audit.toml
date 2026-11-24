@@ -13,5 +13,4 @@
 [advisories]
 # 無視する脆弱性 ID を指定する (対応待ち・誤検知など)。
 # ※ audit.toml と deny.toml の ignore は別リスト。両方に書かないと片方のゲートが赤のまま残る。
-# RUSTSEC-2026-0543: chrono の保守停止通知（脆弱性ではない）。解除トリガは CLAUDE.md の「保留中の脆弱性 advisory」を参照。
-ignore = ["RUSTSEC-2026-0543"]
+ignore = []

@@ -405,7 +405,7 @@ mod tests {
         let event = NotificationEvent {
             subscription_type: "channel.raid".into(),
             event: serde_json::json!({"from_broadcaster_user_name": "X", "viewers": 3}),
-            received_at: chrono::DateTime::from_timestamp(1, 0).unwrap(),
+            received_at: jiff::Timestamp::from_second(1).unwrap(),
         };
         sink.send(event.clone()).unwrap();
         let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())

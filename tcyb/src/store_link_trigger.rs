@@ -439,7 +439,7 @@ mod tests {
         NotificationEvent {
             subscription_type: type_.to_string(),
             event,
-            received_at: chrono::DateTime::from_timestamp(1, 0).unwrap(),
+            received_at: jiff::Timestamp::from_second(1).unwrap(),
         }
     }
 

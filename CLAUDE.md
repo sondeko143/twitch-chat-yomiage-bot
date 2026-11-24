@@ -37,9 +37,7 @@ just check   # fmt-check + clippy + test + check-env-leak（外部ツール監�
 
 ### 保留中の脆弱性 advisory（ignore 登録済み）
 
-- **RUSTSEC-2026-0543（chrono unmaintained）** — 保守停止の通知で、脆弱性ではない。`chrono` は `tcyb` の直接依存（時刻の取得・ローカル時刻への変換・表示）で、安全な更新版が無いため、[deny.toml](deny.toml) と [.cargo/audit.toml](.cargo/audit.toml) の両方に ignore 登録した（2026-11-25）。**解除トリガ:** 通知が取り下げられる、保守が再開される、または `jiff` / `time` へ置き換えたとき。
-
-advisory-db も依存ツリーも随時変わるため、**現況は必ず `just audit` / `cargo deny check advisories` を再実行して確認する**。新たに ignore を足す場合は、両ファイルが別リストである（片方だけだと残り一方が赤）点と、解除トリガをここに併記する点に注意。トリアージ手順は skill `triaging-cargo-audit` を参照。
+現在なし（[deny.toml](deny.toml) / [.cargo/audit.toml](.cargo/audit.toml) の `ignore` はどちらも空）。advisory-db も依存ツリーも随時変わるため、**現況は必ず `just audit` / `cargo deny check advisories` を再実行して確認する**。新たに ignore を足す場合は、両ファイルが別リストである（片方だけだと残り一方が赤）点と、解除トリガをここに併記する点に注意。トリアージ手順は skill `triaging-cargo-audit` を参照。
 
 ## 環境メモ
 

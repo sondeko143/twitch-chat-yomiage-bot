@@ -3,7 +3,8 @@
 
 use super::state::{LinkState, MonitorState, Pane};
 use crate::feed::{ChatLine, Chatter, ConnectionState, NotificationLine, Status};
-use chrono::{DateTime, Local, Utc};
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -106,8 +107,10 @@ fn draw_pane(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn local_time(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%H:%M:%S").to_string()
+fn local_time(at: Timestamp) -> String {
+    at.to_zoned_datetime(TimeZone::system())
+        .strftime("%H:%M:%S")
+        .to_string()
 }
 
 fn dim(text: String) -> Span<'static> {

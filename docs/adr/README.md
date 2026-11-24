@@ -71,3 +71,4 @@ spec 承認後、plan の手前で毎回判定する。1 つでも該当した�
 | [0029](0029-post-store-link-via-helix-send-then-pin-separately.md) | ストアリンクは Helix の Send Chat Message で投稿し、Pin Chat Message で期間なしにピン留めする | Accepted | 2026-11-24 | [ストアリンクのピン留め](../superpowers/specs/2026-11-24-tcyb-pin-game-store-link-design.md) |
 | [0030](0030-resolve-store-url-via-igdb-websites-inside-tcyb.md) | ストア URL は Twitch のゲームの IGDB ID から IGDB websites を引いて決め、その問い合わせは tcyb 内に持つ | Accepted | 2026-11-24 | [ストアリンクのピン留め](../superpowers/specs/2026-11-24-tcyb-pin-game-store-link-design.md) |
 | [0031](0031-track-live-state-via-stream-online-offline-events.md) | ストアリンク機能の配信中判定は、起動時の Get Streams と stream.online / stream.offline の通知で持つ | Accepted | 2026-11-24 | [ストアリンクのピン留め](../superpowers/specs/2026-11-24-tcyb-pin-game-store-link-design.md) |
+| [0032](0032-replace-chrono-with-jiff-in-tcyb.md) | tcyb の時刻処理を chrono から jiff へ置き換える | Accepted | 2026-11-25 | — |

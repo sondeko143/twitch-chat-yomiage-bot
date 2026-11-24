@@ -140,7 +140,7 @@ where
     let hub = &outputs.hub;
     loop {
         ticker.tick().await;
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         match fetch().await {
             Ok(chatters) => {
                 if let Some(log) = &outputs.log {
@@ -164,12 +164,10 @@ where
 }
 
 /// 取得時刻をローカル時刻にして追記する。失敗は warn に出して捨てる（次の周期で再び試す）。
-fn append_chatters_log(
-    log: &ChattersLog,
-    fetched_at: chrono::DateTime<chrono::Utc>,
-    chatters: &[feed::Chatter],
-) {
-    let at = fetched_at.with_timezone(&chrono::Local).naive_local();
+fn append_chatters_log(log: &ChattersLog, fetched_at: jiff::Timestamp, chatters: &[feed::Chatter]) {
+    let at = fetched_at
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .datetime();
     if let Err(err) = log.append(at, chatters.iter().map(|c| c.login.as_str())) {
         warn!(
             "chatters_log append failed ({}): {}",
@@ -341,7 +339,7 @@ async fn chatters_tick(
         api::get_chatters(channel_user_id, user_id, &token, client_id).await
     })
     .await?;
-    let now = chrono::Local::now().naive_local();
+    let now = jiff::ZonedDateTime::now().datetime();
     println!(
         "{}",
         format_chatters_line(
@@ -542,7 +540,7 @@ mod tests {
     /// `YYYY-MM-DD HH:MM:SS,` の後ろ（login の並び）を返す。時刻の書式も確かめる。
     fn logins_part(line: &str) -> &str {
         let (ts, rest) = line.split_once(',').expect("時刻の後にカンマがあるはず");
-        chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
+        jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", ts)
             .unwrap_or_else(|e| panic!("時刻の書式が違う: {ts:?}: {e}"));
         rest
     }

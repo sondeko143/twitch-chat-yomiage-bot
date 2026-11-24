@@ -33,7 +33,7 @@ impl From<tokio_tungstenite::tungstenite::Error> for EventSubError {
 pub struct NotificationEvent {
     pub subscription_type: String,
     pub event: serde_json::Value,
-    pub received_at: chrono::DateTime<chrono::Utc>,
+    pub received_at: jiff::Timestamp,
 }
 
 /// 受けた通知を外（モニタ等）へ渡す口。受け側が閉じていても読み上げは止めない。
@@ -295,7 +295,7 @@ fn interpret_notification(
     let notification = NotificationEvent {
         subscription_type,
         event,
-        received_at: chrono::Utc::now(),
+        received_at: jiff::Timestamp::now(),
     };
     Some((notification, text))
 }

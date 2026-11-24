@@ -18,6 +18,25 @@ pub struct Settings {
     pub notification_speech: Vec<NotificationSpeech>,
     #[serde(default)]
     pub monitor: MonitorSettings,
+    #[serde(default)]
+    pub store_link: StoreLinkSettings,
+}
+
+/// プレイ中ゲームのストアリンク自動ピン留め（`[store_link]`）。
+#[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone)]
+#[serde(default)]
+pub struct StoreLinkSettings {
+    /// 機能を有効にするか。`false` のときは購読も投稿もしない。
+    pub enabled: bool,
+    /// ゲームごとの URL 上書き。書いた順に先頭から照合する。
+    pub overrides: Vec<StoreLinkOverride>,
+}
+
+/// カテゴリ名またはカテゴリ ID と完全一致したゲームに使う URL（`[[store_link.overrides]]`）。
+#[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone)]
+pub struct StoreLinkOverride {
+    pub game: String,
+    pub url: String,
 }
 
 /// `read-chat` のローカル配信口（`[monitor]`）。省略したキーは既定値になる。
@@ -89,6 +108,16 @@ template = "{user_name} さん。フォローありがとうございます。"
 # history_size = 500            # コメントと通知それぞれの保持件数
 # chatters_interval_secs = 60   # 視聴者一覧の取得間隔
 # chatters_log = "chatters.csv" # 視聴者一覧を取得のたびに追記するファイル（省略時は記録しない）
+
+# プレイ中ゲームのストアリンクを配信開始・ゲーム変更時に投稿してピン留めする
+# [store_link]
+# enabled = false   # true で有効。false（省略時）は購読も投稿もしない
+#
+# ゲームごとの URL 上書き（任意）。game は Twitch のカテゴリ名またはカテゴリ ID と完全一致で照合し、
+# 書いた順に先頭から当たったものを使う。当たらなければ IGDB の Steam → itch.io の順で探す
+# [[store_link.overrides]]
+# game = "ゲーム名またはカテゴリ ID"
+# url = "https://store.steampowered.com/app/0000000/"
 "#;
 
 pub fn scaffold_config(config_file: &Path) -> anyhow::Result<()> {
@@ -344,6 +373,62 @@ port = 9000
                 chatters_log: None,
             }
         );
+    }
+
+    #[test]
+    fn load_defaults_store_link_disabled_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), FULL_CONFIG);
+        let s = load_locked(&cfg, None, Path::new("/d")).unwrap();
+        assert!(!s.store_link.enabled);
+        assert!(s.store_link.overrides.is_empty());
+    }
+
+    #[test]
+    fn load_reads_store_link_overrides_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(
+            "{}
+[store_link]
+enabled = true
+
+[[store_link.overrides]]
+game = \"Game A\"
+url = \"https://store.steampowered.com/app/1\"
+
+[[store_link.overrides]]
+game = \"12345\"
+url = \"https://example.itch.io/b\"
+",
+            FULL_CONFIG
+        );
+        let cfg = write_config(dir.path(), &body);
+        let s = load_locked(&cfg, None, Path::new("/d")).unwrap();
+        assert!(s.store_link.enabled);
+        assert_eq!(
+            s.store_link.overrides,
+            vec![
+                StoreLinkOverride {
+                    game: "Game A".into(),
+                    url: "https://store.steampowered.com/app/1".into()
+                },
+                StoreLinkOverride {
+                    game: "12345".into(),
+                    url: "https://example.itch.io/b".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scaffold_template_documents_store_link_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        scaffold_config(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# [store_link]"), "{text}");
+        assert!(text.contains("# enabled = false"), "{text}");
+        assert!(text.contains("# [[store_link.overrides]]"), "{text}");
     }
 
     #[test]

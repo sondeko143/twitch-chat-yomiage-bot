@@ -13,6 +13,8 @@ mod paths;
 mod profiling;
 mod settings;
 mod store;
+mod store_link;
+mod store_link_trigger;
 mod yomiage;
 use anyhow::Result;
 use clap::{Parser, Subcommand};

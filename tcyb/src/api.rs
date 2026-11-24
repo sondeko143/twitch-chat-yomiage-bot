@@ -7,7 +7,7 @@ lazy_static! {
     /// プロセス全体で使い回す HTTP クライアント。呼び出しごとに新規生成すると
     /// DNS+TLS ハンドシェイクを払い直すため、コネクションプール/keep-alive を
     /// 共有して再利用する。
-    static ref HTTP_CLIENT: reqwest::Client = build_http_client(TWITCH_API_HOST);
+    pub(crate) static ref HTTP_CLIENT: reqwest::Client = build_http_client(TWITCH_API_HOST);
 }
 
 /// 共有 HTTP クライアントを組む。`retry_host` は張り直しを許すホスト。
@@ -47,12 +47,19 @@ const TWITCH_API_HOST: &str = "api.twitch.tv";
 pub(crate) const TWITCH_USERS_API_URL: &str = formatcp!("https://{}/helix/users", TWITCH_API_HOST);
 const TWITCH_BANS_API_URL: &str = formatcp!("https://{}/helix/moderation/bans", TWITCH_API_HOST);
 const TWITCH_CHATTERS_API_URL: &str = formatcp!("https://{}/helix/chat/chatters", TWITCH_API_HOST);
+pub(crate) const TWITCH_GAMES_API_URL: &str = formatcp!("https://{}/helix/games", TWITCH_API_HOST);
+const TWITCH_CHAT_MESSAGES_API_URL: &str =
+    formatcp!("https://{}/helix/chat/messages", TWITCH_API_HOST);
+const TWITCH_CHAT_PINS_API_URL: &str = formatcp!("https://{}/helix/chat/pins", TWITCH_API_HOST);
+const TWITCH_CHANNELS_API_URL: &str = formatcp!("https://{}/helix/channels", TWITCH_API_HOST);
+const TWITCH_STREAMS_API_URL: &str = formatcp!("https://{}/helix/streams", TWITCH_API_HOST);
 const TWITCH_FOLLOWED_API_URL: &str =
     formatcp!("https://{}/helix/channels/followed", TWITCH_API_HOST);
 const TWITCH_SUB_EVENT_API_URL: &str =
     formatcp!("https://{}/helix/eventsub/subscriptions", TWITCH_API_HOST);
 const TWITCH_ID_HOST: &str = "id.twitch.tv";
-const TWITCH_OAUTH2_TOKEN_URL: &str = formatcp!("https://{}/oauth2/token", TWITCH_ID_HOST);
+pub(crate) const TWITCH_OAUTH2_TOKEN_URL: &str =
+    formatcp!("https://{}/oauth2/token", TWITCH_ID_HOST);
 pub const TWITCH_OAUTH2_AUTHZ_URL: &str = formatcp!("https://{}/oauth2/authorize", TWITCH_ID_HOST);
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -336,6 +343,144 @@ pub async fn get_followed(
     Ok(res)
 }
 
+/// Get Games の応答のうち使う部分。
+#[derive(Deserialize)]
+struct GamesResponse {
+    #[serde(default)]
+    data: Vec<GameData>,
+}
+
+#[derive(Deserialize)]
+struct GameData {
+    /// IGDB 上の ID。IGDB に載っていないカテゴリでは空文字列。
+    #[serde(default)]
+    igdb_id: String,
+}
+
+/// カテゴリ ID（Get Games の `id`）に対応する IGDB の ID を引く。
+/// カテゴリが無い、または `igdb_id` が空なら `None`。
+pub(crate) async fn get_game_igdb_id_from(
+    url: &str,
+    category_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<Option<String>, reqwest::Error> {
+    let res: GamesResponse = HTTP_CLIENT
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[("id", category_id)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(res
+        .data
+        .into_iter()
+        .map(|g| g.igdb_id)
+        .find(|id| !id.is_empty()))
+}
+
+#[derive(Deserialize)]
+struct ChannelsResponse {
+    #[serde(default)]
+    data: Vec<ChannelData>,
+}
+
+#[derive(Deserialize)]
+struct ChannelData {
+    #[serde(default)]
+    game_id: String,
+    #[serde(default)]
+    game_name: String,
+}
+
+/// Get Channel Information で配信者の今のカテゴリ（ID, 名前）を引く。
+/// カテゴリ未設定なら ID は空文字列。チャンネルが返らなければ `None`。
+pub(crate) async fn get_channel_category(
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<Option<(String, String)>, reqwest::Error> {
+    get_channel_category_from(
+        TWITCH_CHANNELS_API_URL,
+        broadcaster_id,
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn get_channel_category_from(
+    url: &str,
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<Option<(String, String)>, reqwest::Error> {
+    let res: ChannelsResponse = HTTP_CLIENT
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[("broadcaster_id", broadcaster_id)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(res
+        .data
+        .into_iter()
+        .next()
+        .map(|c| (c.game_id, c.game_name)))
+}
+
+#[derive(Deserialize)]
+struct StreamsResponse {
+    #[serde(default)]
+    data: Vec<StreamData>,
+}
+
+#[derive(Deserialize)]
+struct StreamData {
+    #[serde(default, rename = "type")]
+    type_: String,
+}
+
+/// Get Streams で配信者が今配信中（`type` が `live`）かを調べる。
+pub(crate) async fn is_stream_live(
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<bool, reqwest::Error> {
+    is_stream_live_from(
+        TWITCH_STREAMS_API_URL,
+        broadcaster_id,
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn is_stream_live_from(
+    url: &str,
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<bool, reqwest::Error> {
+    let res: StreamsResponse = HTTP_CLIENT
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[("user_id", broadcaster_id)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(res.data.iter().any(|s| s.type_ == "live"))
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 pub struct EventSubSubscription {
     #[serde(rename = "type")]
@@ -354,17 +499,19 @@ pub struct EventSubTransport {
 /// セッション開始時に購読する EventSub の一覧を組む。
 ///
 /// `broadcaster_id` は設定の `channel` から解決した配信者の ID、`bot_id` は bot
-/// アカウントの ID（moderator / 読み取りユーザ）。
+/// アカウントの ID（moderator / 読み取りユーザ）。`store_link` が真なら、ストアリンクの
+/// きっかけ（配信の開始・終了、カテゴリの変更）も購読する。
 pub fn desired_subscriptions(
     broadcaster_id: &str,
     bot_id: &str,
     session_id: &str,
+    store_link: bool,
 ) -> Vec<EventSubSubscription> {
     let transport = || EventSubTransport {
         method: "websocket",
         session_id: session_id.to_string(),
     };
-    vec![
+    let mut subs = vec![
         EventSubSubscription {
             type_: "channel.follow",
             version: "2",
@@ -389,7 +536,24 @@ pub fn desired_subscriptions(
             }),
             transport: transport(),
         },
-    ]
+    ];
+    if store_link {
+        // stream.offline は「配信中か」を追うためだけに購読する（オフライン中の
+        // channel.update では投稿しない）。
+        for (type_, version) in [
+            ("stream.online", "1"),
+            ("channel.update", "2"),
+            ("stream.offline", "1"),
+        ] {
+            subs.push(EventSubSubscription {
+                type_,
+                version,
+                condition: serde_json::json!({ "broadcaster_user_id": broadcaster_id }),
+                transport: transport(),
+            });
+        }
+    }
+    subs
 }
 
 pub async fn sub_event(
@@ -410,6 +574,191 @@ pub async fn sub_event(
     Ok(res)
 }
 
+/// Send Chat Message / Pin / Unpin の失敗。401 / 403 は呼び出し側が
+/// 「スコープ不足、または bot がモデレーターでない」と分かるよう別枠にする。
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HelixWriteError {
+    #[error("HTTP {0}: スコープ不足、または bot がモデレーターでない")]
+    AuthRejected(u16),
+    #[error("HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("メッセージが送られなかった (code={code}, message={message})")]
+    Dropped { code: String, message: String },
+    #[error("投稿の応答に data が無い")]
+    EmptyResponse,
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+}
+
+/// 401 はトークン切れでも返るので、共有ストアのトークン更新（1 回まで）の対象にする。
+/// 403 は更新しても直らないので対象外。
+impl crate::chat::Unauthorized for HelixWriteError {
+    fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::AuthRejected(401))
+    }
+}
+
+/// 2xx 以外を `HelixWriteError` にして返す。
+async fn check_write_status(res: reqwest::Response) -> Result<reqwest::Response, HelixWriteError> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(HelixWriteError::AuthRejected(status.as_u16()));
+    }
+    let body = res.text().await.unwrap_or_default();
+    Err(HelixWriteError::Status {
+        status: status.as_u16(),
+        body,
+    })
+}
+
+#[derive(Serialize)]
+struct SendChatMessageBody<'a> {
+    broadcaster_id: &'a str,
+    sender_id: &'a str,
+    message: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SendChatMessageResponse {
+    #[serde(default)]
+    data: Vec<SentMessage>,
+}
+
+#[derive(Deserialize)]
+struct SentMessage {
+    message_id: String,
+    is_sent: bool,
+    #[serde(default)]
+    drop_reason: Option<DropReason>,
+}
+
+#[derive(Deserialize)]
+struct DropReason {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// bot アカウントで本文を投稿し、送られたメッセージの ID を返す。
+/// `is_sent` が false（Twitch が捨てた）ならエラー。
+pub(crate) async fn send_chat_message(
+    broadcaster_id: &str,
+    sender_id: &str,
+    message: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<String, HelixWriteError> {
+    send_chat_message_to(
+        TWITCH_CHAT_MESSAGES_API_URL,
+        broadcaster_id,
+        sender_id,
+        message,
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn send_chat_message_to(
+    url: &str,
+    broadcaster_id: &str,
+    sender_id: &str,
+    message: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<String, HelixWriteError> {
+    let res = HTTP_CLIENT
+        .post(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .json(&SendChatMessageBody {
+            broadcaster_id,
+            sender_id,
+            message,
+        })
+        .send()
+        .await?;
+    let parsed: SendChatMessageResponse = check_write_status(res).await?.json().await?;
+    let sent = parsed
+        .data
+        .into_iter()
+        .next()
+        .ok_or(HelixWriteError::EmptyResponse)?;
+    if sent.is_sent {
+        return Ok(sent.message_id);
+    }
+    let reason = sent.drop_reason.unwrap_or(DropReason {
+        code: "unknown".to_string(),
+        message: String::new(),
+    });
+    Err(HelixWriteError::Dropped {
+        code: reason.code,
+        message: reason.message,
+    })
+}
+
+/// 投稿済みメッセージをピン留めする（`duration_seconds` は付けない）。
+pub(crate) async fn pin_chat_message(
+    broadcaster_id: &str,
+    moderator_id: &str,
+    message_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<(), HelixWriteError> {
+    pins_request(
+        reqwest::Method::PUT,
+        TWITCH_CHAT_PINS_API_URL,
+        [broadcaster_id, moderator_id, message_id],
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+/// ピン留めを外す。
+pub(crate) async fn unpin_chat_message(
+    broadcaster_id: &str,
+    moderator_id: &str,
+    message_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<(), HelixWriteError> {
+    pins_request(
+        reqwest::Method::DELETE,
+        TWITCH_CHAT_PINS_API_URL,
+        [broadcaster_id, moderator_id, message_id],
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn pins_request(
+    method: reqwest::Method,
+    url: &str,
+    [broadcaster_id, moderator_id, message_id]: [&str; 3],
+    access_token: &str,
+    client_id: &str,
+) -> Result<(), HelixWriteError> {
+    let res = HTTP_CLIENT
+        .request(method, url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[
+            ("broadcaster_id", broadcaster_id),
+            ("moderator_id", moderator_id),
+            ("message_id", message_id),
+        ])
+        .send()
+        .await?;
+    check_write_status(res).await?;
+    Ok(())
+}
+
 fn auth_headers(access_token: &str, client_id: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.append(
@@ -424,7 +773,10 @@ fn auth_headers(access_token: &str, client_id: &str) -> HeaderMap {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_http_client, desired_subscriptions, get_chatters_from, get_user_from};
+    use super::{
+        build_http_client, desired_subscriptions, get_channel_category_from, get_chatters_from,
+        get_user_from, is_stream_live_from, pins_request, send_chat_message_to, HelixWriteError,
+    };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -653,9 +1005,129 @@ mod tests {
         assert!(err.is_timeout(), "{err:?}");
     }
 
+    /// ストアリンク有効時は従来の 3 種の後ろに、配信の開始・終了とチャンネル情報の更新が足される。
+    #[test]
+    fn store_link_adds_stream_online_offline_and_channel_update() {
+        let base = desired_subscriptions("chan1", "bot1", "sess", false);
+        let subs = desired_subscriptions("chan1", "bot1", "sess", true);
+
+        assert_eq!(subs[..base.len()], base[..]);
+        let added: Vec<_> = subs[base.len()..]
+            .iter()
+            .map(|s| (s.type_, s.version, s.condition.clone()))
+            .collect();
+        assert_eq!(
+            added,
+            vec![
+                (
+                    "stream.online",
+                    "1",
+                    json!({"broadcaster_user_id": "chan1"})
+                ),
+                (
+                    "channel.update",
+                    "2",
+                    json!({"broadcaster_user_id": "chan1"})
+                ),
+                (
+                    "stream.offline",
+                    "1",
+                    json!({"broadcaster_user_id": "chan1"})
+                ),
+            ]
+        );
+        assert!(subs
+            .iter()
+            .all(|s| s.transport.method == "websocket" && s.transport.session_id == "sess"));
+    }
+
+    fn json_response(body: &str) -> &'static str {
+        Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    #[tokio::test]
+    async fn channel_category_comes_from_get_channel_information() {
+        let (url, rx) =
+            fake(json_response(r#"{"data":[{"broadcaster_id":"b1","game_id":"33214","game_name":"Fortnite","title":"t"}]}"#)).await;
+
+        let got = within(
+            "get_channel_category",
+            get_channel_category_from(&url, "b1", "tok", "cid"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got, Some(("33214".to_string(), "Fortnite".to_string())));
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("GET /helix/x?broadcaster_id=b1 "), "{req}");
+        assert!(req.contains("Bearer tok"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn channel_without_data_has_no_category() {
+        let (url, _rx) = fake(json_response(r#"{"data":[]}"#)).await;
+
+        let got = within(
+            "get_channel_category",
+            get_channel_category_from(&url, "b1", "tok", "cid"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn stream_is_live_only_when_get_streams_returns_a_live_stream() {
+        for (body, live) in [
+            (r#"{"data":[{"user_id":"b1","type":"live"}]}"#, true),
+            (r#"{"data":[]}"#, false),
+        ] {
+            let (url, rx) = fake(json_response(body)).await;
+
+            let got = within(
+                "is_stream_live",
+                is_stream_live_from(&url, "b1", "tok", "cid"),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(got, live, "{body}");
+            let req = rx.await.unwrap();
+            assert!(req.starts_with("GET /helix/x?user_id=b1 "), "{req}");
+        }
+    }
+
+    /// 401 だけがトークン更新（1 回）の対象。403 は更新しても直らない。
+    #[test]
+    fn only_401_write_errors_trigger_a_token_refresh() {
+        use crate::chat::Unauthorized;
+        assert!(HelixWriteError::AuthRejected(401).is_unauthorized());
+        assert!(!HelixWriteError::AuthRejected(403).is_unauthorized());
+        assert!(!HelixWriteError::EmptyResponse.is_unauthorized());
+    }
+
+    #[test]
+    fn read_endpoints_are_the_documented_helix_urls() {
+        assert_eq!(
+            super::TWITCH_CHANNELS_API_URL,
+            "https://api.twitch.tv/helix/channels"
+        );
+        assert_eq!(
+            super::TWITCH_STREAMS_API_URL,
+            "https://api.twitch.tv/helix/streams"
+        );
+    }
+
     #[test]
     fn subscribes_follow_raid_and_chat_notification_for_the_channel() {
-        let subs = desired_subscriptions("chan1", "bot1", "sess");
+        let subs = desired_subscriptions("chan1", "bot1", "sess", false);
 
         let got: Vec<_> = subs
             .iter()
@@ -684,5 +1156,203 @@ mod tests {
         assert!(subs
             .iter()
             .all(|s| s.transport.method == "websocket" && s.transport.session_id == "sess"));
+    }
+
+    /// 1 リクエスト分（ヘッダ + ボディ）を読み、固定応答を返して生テキストを送る偽サーバ。
+    async fn serve_once(
+        listener: TcpListener,
+        response: &'static str,
+        tx: tokio::sync::oneshot::Sender<String>,
+    ) {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut seen: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        while conn.read_exact(&mut byte).await.is_ok() {
+            seen.push(byte[0]);
+            if seen.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&seen).into_owned();
+        let len = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        conn.read_exact(&mut body).await.unwrap();
+        conn.write_all(response.as_bytes()).await.unwrap();
+        let _ = tx.send(format!("{head}{}", String::from_utf8_lossy(&body)));
+    }
+
+    async fn fake(response: &'static str) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(serve_once(listener, response, tx));
+        (format!("http://{addr}/helix/x"), rx)
+    }
+
+    const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+
+    #[tokio::test]
+    async fn send_chat_message_posts_json_and_returns_message_id() {
+        let body = r#"{"data":[{"message_id":"m-1","is_sent":true,"drop_reason":null}]}"#;
+        let res: &'static str = Box::leak(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_boxed_str(),
+        );
+        let (url, rx) = fake(res).await;
+
+        let id = within(
+            "send",
+            send_chat_message_to(&url, "b1", "s1", "https://store/x", "tok", "cid"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(id, "m-1");
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /helix/x "), "{req}");
+        assert!(req.contains("Bearer tok") && req.contains("cid"), "{req}");
+        let sent: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"broadcaster_id": "b1", "sender_id": "s1", "message": "https://store/x"})
+        );
+    }
+
+    #[tokio::test]
+    async fn send_chat_message_errors_with_drop_reason_when_not_sent() {
+        let body = r#"{"data":[{"message_id":"","is_sent":false,"drop_reason":{"code":"msg_duplicate","message":"dup"}}]}"#;
+        let res: &'static str = Box::leak(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_boxed_str(),
+        );
+        let (url, _rx) = fake(res).await;
+
+        let err = within(
+            "send",
+            send_chat_message_to(&url, "b1", "s1", "m", "tok", "cid"),
+        )
+        .await
+        .unwrap_err();
+
+        match &err {
+            HelixWriteError::Dropped { code, message } => {
+                assert_eq!((code.as_str(), message.as_str()), ("msg_duplicate", "dup"));
+            }
+            other => panic!("Dropped のはず: {other:?}"),
+        }
+        assert!(err.to_string().contains("msg_duplicate"));
+    }
+
+    #[tokio::test]
+    async fn pin_uses_put_with_exact_query_and_no_duration() {
+        let (url, rx) = fake(NO_CONTENT).await;
+
+        within(
+            "pin",
+            pins_request(
+                reqwest::Method::PUT,
+                &url,
+                ["b1", "m1", "msg1"],
+                "tok",
+                "cid",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let req = rx.await.unwrap();
+        let line = req.lines().next().unwrap();
+        assert!(line.starts_with("PUT /helix/x?"), "{line}");
+        assert!(line.contains("broadcaster_id=b1"), "{line}");
+        assert!(line.contains("moderator_id=m1"), "{line}");
+        assert!(line.contains("message_id=msg1"), "{line}");
+        assert!(!line.contains("duration_seconds"), "{line}");
+        assert!(req.contains("Bearer tok"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn unpin_uses_delete_with_same_query() {
+        let (url, rx) = fake(NO_CONTENT).await;
+
+        within(
+            "unpin",
+            pins_request(
+                reqwest::Method::DELETE,
+                &url,
+                ["b1", "m1", "msg1"],
+                "tok",
+                "cid",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let line = rx.await.unwrap().lines().next().unwrap().to_string();
+        assert!(line.starts_with("DELETE /helix/x?"), "{line}");
+        assert!(
+            line.contains("broadcaster_id=b1&moderator_id=m1&message_id=msg1"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_and_forbidden_are_reported_as_scope_or_moderator_problems() {
+        for (res, code) in [
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                401,
+            ),
+            ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 403),
+        ] {
+            let (url, _rx) = fake(res).await;
+            let err = within(
+                "pin",
+                pins_request(reqwest::Method::PUT, &url, ["b", "m", "x"], "t", "c"),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, HelixWriteError::AuthRejected(c) if c == code),
+                "{err:?}"
+            );
+            assert!(err
+                .to_string()
+                .contains("スコープ不足、または bot がモデレーターでない"));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_statuses_carry_status_and_body() {
+        let (url, _rx) = fake("HTTP/1.1 409 Conflict\r\nContent-Length: 7\r\n\r\npinned!").await;
+
+        let err = within(
+            "pin",
+            pins_request(reqwest::Method::PUT, &url, ["b", "m", "x"], "t", "c"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, HelixWriteError::Status { status: 409, body } if body == "pinned!"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn write_endpoints_are_the_documented_helix_urls() {
+        assert_eq!(
+            super::TWITCH_CHAT_MESSAGES_API_URL,
+            "https://api.twitch.tv/helix/chat/messages"
+        );
+        assert_eq!(
+            super::TWITCH_CHAT_PINS_API_URL,
+            "https://api.twitch.tv/helix/chat/pins"
+        );
     }
 }

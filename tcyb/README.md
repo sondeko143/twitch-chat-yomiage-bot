@@ -134,6 +134,39 @@ template = "{system_message}"
 >
 > また、`greeting_template` を一度も設定していなかった場合は、従来は組み込みの既定のフォロー挨拶が読み上げられていた。この変更後は `type = "channel.follow"` の `[[notification_speech]]` を追加するまでフォローは無言になり、エラーも表示されない。
 
+### ストアリンクのピン留め（`[store_link]`）
+
+配信開始時とカテゴリ（ゲーム）変更時に、プレイ中ゲームの Steam / itch.io のストアページ URL を bot アカウントからチャットへ投稿し、期間を付けずにピン留めする（ピンは配信終了時に Twitch が外す。bot は外さない）。既定は無効。`config.toml` で有効にする。
+
+```toml
+[store_link]
+enabled = true   # 既定 false。false のときは購読も投稿もしない
+
+# ゲームごとの URL 上書き（任意）。書いた順に先頭から当たったものを使う
+[[store_link.overrides]]
+game = "Hades"   # カテゴリ名、またはカテゴリ ID と完全一致
+url = "https://store.steampowered.com/app/1145360/"
+```
+
+- 有効にすると、EventSub で `stream.online` / `stream.offline` / `channel.update` を追加で購読する。
+- URL は次の順に決める。**対応表（`[[store_link.overrides]]`）→ IGDB の Steam → IGDB の itch.io → 無し**。IGDB へは Twitch のゲームの IGDB ID から引く。IGDB に登録が無いゲームは、対応表を書かない限りリンクが出ない。
+- 対応表の `game` は、Twitch のカテゴリ名またはカテゴリ ID のどちらかと**完全一致**で照合する（部分一致はしない）。
+- 投稿する本文は URL だけ。ピン留めに期間は付けないので、配信が終わると Twitch がピンを外す（bot が外すのではない）。リンクの無いカテゴリへ変わったとき、および新しいゲームのリンクの解決・投稿・ピン留めに失敗したときは、前のゲームのリンクを残さないよう、この機能がピン留めしたものだけを外す。
+- `url` が空の対応表の行は、起動時に警告を出して無視する。
+- 配信中かどうかは、起動時の Get Streams と、以降の `stream.online` / `stream.offline` で持つ。EventSub の再接続中に届かなかった通知は失われる。
+- 失敗（投稿・ピン留め・URL の解決）は `ストアリンク:` で始まる警告ログに出るだけで、`read-chat` は止まらない。
+
+> **必要な権限:** `auth-code` のスコープに `user:write:chat`（投稿）と `moderator:manage:chat_messages`（ピン留め・ピン外し）が加わった。さらに bot アカウント（設定の `username`）が対象チャンネルの**モデレーター**であること。モデレーターでないとピン留めが 403 で失敗する。
+>
+> **移行時の注意:** 以前に認可済みのトークンには上の 2 スコープが無いので、`[store_link]` を有効にする前に **`auth-code` で再認可を 1 回行う**こと（`refresh-token` ではスコープは増えない）。再認可するまでは、投稿を試みるたびにトークンの更新が 1 回走り、そのあと警告ログが出て投稿されない。
+
+> **注意（挙動）:**
+>
+> - 配信の途中で `read-chat` を起動した場合は、次にカテゴリが変わるまで投稿しない。タイトルだけの変更では投稿しない。
+> - Twitch のピン留めはチャンネルに 1 つだけなので、配信者が手でピン留めしていたメッセージは、この機能のピン留めで置き換わる。
+
+設計の背景は [ADR-0029](../docs/adr/0029-post-store-link-via-helix-send-then-pin-separately.md) / [ADR-0030](../docs/adr/0030-resolve-store-url-via-igdb-websites-inside-tcyb.md) / [ADR-0031](../docs/adr/0031-track-live-state-via-stream-online-offline-events.md)。
+
 ### 監視 TUI（`tcyb monitor`）
 
 配信中にコメント・通知・視聴者一覧を一望するための閲覧専用 TUI。`read-chat` が自分の中でローカル配信口を開き、`tcyb monitor` がそこへ別プロセスとして接続する。

@@ -16,7 +16,7 @@ use std::path::Path;
 use std::{net::SocketAddr, path::PathBuf};
 
 /// `auth-code` が要求するスコープ（空白区切り）。
-const SCOPES: &str = "chat:read chat:edit moderator:manage:banned_users channel:moderate moderator:read:chatters moderator:read:followers user:read:follows user:read:chat";
+const SCOPES: &str = "chat:read chat:edit moderator:manage:banned_users channel:moderate moderator:read:chatters moderator:read:followers user:read:follows user:read:chat user:write:chat moderator:manage:chat_messages";
 
 pub async fn auth_code_grant(
     listen_addr: &str,
@@ -153,6 +153,8 @@ mod tests {
     fn scopes_include_chat_read_for_chat_notification_and_keep_existing() {
         let scopes: Vec<&str> = SCOPES.split(' ').collect();
         assert!(scopes.contains(&"user:read:chat"));
+        assert!(scopes.contains(&"user:write:chat"));
+        assert!(scopes.contains(&"moderator:manage:chat_messages"));
         for kept in [
             "chat:read",
             "chat:edit",

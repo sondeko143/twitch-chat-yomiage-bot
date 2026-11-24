@@ -167,6 +167,35 @@ impl Monitor {
     }
 }
 
+/// ストアリンクの投稿・ピン留め（`[store_link]`）の処理を別タスクで起動し、通知の送り口を返す。
+/// `enabled = false` なら何も起動せず `None`。`Monitor` と同じく再接続をまたいで生き続け、
+/// 捨てるとタスクを止める。
+fn start_store_link(
+    settings: &Settings,
+    store: &SharedStore,
+    broadcaster_id: &str,
+    bot_id: &str,
+) -> Option<(NotificationSink, AbortOnDrop)> {
+    if !settings.store_link.enabled {
+        return None;
+    }
+    let actions = crate::store_link_trigger::HelixActions {
+        store: store.clone(),
+        client_id: settings.client_id.clone(),
+        client_secret: settings.client_secret.clone(),
+        broadcaster_id: broadcaster_id.to_string(),
+        bot_id: bot_id.to_string(),
+        resolver: crate::store_link::StoreLinkResolver::new(
+            settings.client_id.clone(),
+            settings.client_secret.clone(),
+            settings.store_link.overrides.clone(),
+        ),
+    };
+    let (sink, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(crate::store_link_trigger::run(actions, rx));
+    Some((sink, AbortOnDrop(vec![task.abort_handle()])))
+}
+
 /// 捨てたときに抱えているタスクを止める。
 struct AbortOnDrop(Vec<tokio::task::AbortHandle>);
 
@@ -229,6 +258,13 @@ pub async fn yomiage(settings: &Settings) -> anyhow::Result<()> {
     // 再接続のループの外で 1 度だけ起動する（ハブの保持内容を再接続で失わない）
     let monitor = Monitor::start(settings, &store, &broadcaster_id, &user_id, chatters_log).await;
     let hub = monitor.as_ref().map(|m| m.hub.clone());
+    let store_link = start_store_link(settings, &store, &broadcaster_id, &user_id);
+    let sinks: Vec<NotificationSink> = monitor
+        .as_ref()
+        .map(|m| m.sink.clone())
+        .into_iter()
+        .chain(store_link.as_ref().map(|(sink, _)| sink.clone()))
+        .collect();
     loop {
         let access_token = store.lock().await.access_token().to_string();
         let mut chat_t = tokio::spawn(read_chat_client_loop(
@@ -254,7 +290,8 @@ pub async fn yomiage(settings: &Settings) -> anyhow::Result<()> {
             settings.operations.clone(),
             settings.notification_speech.clone(),
             EVENT_TIMEOUT_SECS,
-            monitor.as_ref().map(|m| m.sink.clone()),
+            sinks.clone(),
+            settings.store_link.enabled,
             hub.clone()
                 .map(|hub| LinkStatus::connecting(hub, Link::EventSub)),
         ));
@@ -344,6 +381,20 @@ mod tests {
         assert!(open_chatters_log(&monitor(false, None), "ch", "bot")
             .unwrap()
             .is_none());
+    }
+
+    /// 無効なら送り口も作らず、タスクも起動しない（ランタイムの外で呼んでも spawn で落ちない）。
+    #[test]
+    fn store_link_disabled_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::save_tokens(dir.path(), "data.json", "old".into(), "refresh".into()).unwrap();
+        let store: SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(
+            Store::new(dir.path(), "data.json").unwrap(),
+        ));
+        let settings = Settings::default();
+        assert!(!settings.store_link.enabled);
+
+        assert!(start_store_link(&settings, &store, "b1", "u1").is_none());
     }
 
     #[tokio::test]

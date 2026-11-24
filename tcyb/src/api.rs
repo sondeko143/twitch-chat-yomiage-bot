@@ -48,6 +48,9 @@ pub(crate) const TWITCH_USERS_API_URL: &str = formatcp!("https://{}/helix/users"
 const TWITCH_BANS_API_URL: &str = formatcp!("https://{}/helix/moderation/bans", TWITCH_API_HOST);
 const TWITCH_CHATTERS_API_URL: &str = formatcp!("https://{}/helix/chat/chatters", TWITCH_API_HOST);
 pub(crate) const TWITCH_GAMES_API_URL: &str = formatcp!("https://{}/helix/games", TWITCH_API_HOST);
+const TWITCH_CHAT_MESSAGES_API_URL: &str =
+    formatcp!("https://{}/helix/chat/messages", TWITCH_API_HOST);
+const TWITCH_CHAT_PINS_API_URL: &str = formatcp!("https://{}/helix/chat/pins", TWITCH_API_HOST);
 const TWITCH_FOLLOWED_API_URL: &str =
     formatcp!("https://{}/helix/channels/followed", TWITCH_API_HOST);
 const TWITCH_SUB_EVENT_API_URL: &str =
@@ -450,6 +453,187 @@ pub async fn sub_event(
     Ok(res)
 }
 
+/// Send Chat Message / Pin / Unpin の失敗。401 / 403 は呼び出し側が
+/// 「スコープ不足、または bot がモデレーターでない」と分かるよう別枠にする。
+#[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // Task 4 で read-chat から使う
+pub(crate) enum HelixWriteError {
+    #[error("HTTP {0}: スコープ不足、または bot がモデレーターでない")]
+    Forbidden(u16),
+    #[error("HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("メッセージが送られなかった (code={code}, message={message})")]
+    Dropped { code: String, message: String },
+    #[error("投稿の応答に data が無い")]
+    EmptyResponse,
+    #[error(transparent)]
+    Request(#[from] reqwest::Error),
+}
+
+/// 2xx 以外を `HelixWriteError` にして返す。
+async fn check_write_status(res: reqwest::Response) -> Result<reqwest::Response, HelixWriteError> {
+    let status = res.status();
+    if status.is_success() {
+        return Ok(res);
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(HelixWriteError::Forbidden(status.as_u16()));
+    }
+    let body = res.text().await.unwrap_or_default();
+    Err(HelixWriteError::Status {
+        status: status.as_u16(),
+        body,
+    })
+}
+
+#[derive(Serialize)]
+struct SendChatMessageBody<'a> {
+    broadcaster_id: &'a str,
+    sender_id: &'a str,
+    message: &'a str,
+}
+
+#[derive(Deserialize)]
+struct SendChatMessageResponse {
+    #[serde(default)]
+    data: Vec<SentMessage>,
+}
+
+#[derive(Deserialize)]
+struct SentMessage {
+    message_id: String,
+    is_sent: bool,
+    #[serde(default)]
+    drop_reason: Option<DropReason>,
+}
+
+#[derive(Deserialize)]
+struct DropReason {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// bot アカウントで本文を投稿し、送られたメッセージの ID を返す。
+/// `is_sent` が false（Twitch が捨てた）ならエラー。
+#[allow(dead_code)] // Task 4 で read-chat から使う
+pub(crate) async fn send_chat_message(
+    broadcaster_id: &str,
+    sender_id: &str,
+    message: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<String, HelixWriteError> {
+    send_chat_message_to(
+        TWITCH_CHAT_MESSAGES_API_URL,
+        broadcaster_id,
+        sender_id,
+        message,
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn send_chat_message_to(
+    url: &str,
+    broadcaster_id: &str,
+    sender_id: &str,
+    message: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<String, HelixWriteError> {
+    let res = HTTP_CLIENT
+        .post(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .json(&SendChatMessageBody {
+            broadcaster_id,
+            sender_id,
+            message,
+        })
+        .send()
+        .await?;
+    let parsed: SendChatMessageResponse = check_write_status(res).await?.json().await?;
+    let sent = parsed
+        .data
+        .into_iter()
+        .next()
+        .ok_or(HelixWriteError::EmptyResponse)?;
+    if sent.is_sent {
+        return Ok(sent.message_id);
+    }
+    let reason = sent.drop_reason.unwrap_or(DropReason {
+        code: "unknown".to_string(),
+        message: String::new(),
+    });
+    Err(HelixWriteError::Dropped {
+        code: reason.code,
+        message: reason.message,
+    })
+}
+
+/// 投稿済みメッセージをピン留めする（`duration_seconds` は付けない）。
+#[allow(dead_code)] // Task 4 で read-chat から使う
+pub(crate) async fn pin_chat_message(
+    broadcaster_id: &str,
+    moderator_id: &str,
+    message_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<(), HelixWriteError> {
+    pins_request(
+        reqwest::Method::PUT,
+        TWITCH_CHAT_PINS_API_URL,
+        [broadcaster_id, moderator_id, message_id],
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+/// ピン留めを外す。
+#[allow(dead_code)] // Task 4 で read-chat から使う
+pub(crate) async fn unpin_chat_message(
+    broadcaster_id: &str,
+    moderator_id: &str,
+    message_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<(), HelixWriteError> {
+    pins_request(
+        reqwest::Method::DELETE,
+        TWITCH_CHAT_PINS_API_URL,
+        [broadcaster_id, moderator_id, message_id],
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn pins_request(
+    method: reqwest::Method,
+    url: &str,
+    [broadcaster_id, moderator_id, message_id]: [&str; 3],
+    access_token: &str,
+    client_id: &str,
+) -> Result<(), HelixWriteError> {
+    let res = HTTP_CLIENT
+        .request(method, url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[
+            ("broadcaster_id", broadcaster_id),
+            ("moderator_id", moderator_id),
+            ("message_id", message_id),
+        ])
+        .send()
+        .await?;
+    check_write_status(res).await?;
+    Ok(())
+}
+
 fn auth_headers(access_token: &str, client_id: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.append(
@@ -464,7 +648,10 @@ fn auth_headers(access_token: &str, client_id: &str) -> HeaderMap {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_http_client, desired_subscriptions, get_chatters_from, get_user_from};
+    use super::{
+        build_http_client, desired_subscriptions, get_chatters_from, get_user_from, pins_request,
+        send_chat_message_to, HelixWriteError,
+    };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -724,5 +911,203 @@ mod tests {
         assert!(subs
             .iter()
             .all(|s| s.transport.method == "websocket" && s.transport.session_id == "sess"));
+    }
+
+    /// 1 リクエスト分（ヘッダ + ボディ）を読み、固定応答を返して生テキストを送る偽サーバ。
+    async fn serve_once(
+        listener: TcpListener,
+        response: &'static str,
+        tx: tokio::sync::oneshot::Sender<String>,
+    ) {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut seen: Vec<u8> = Vec::new();
+        let mut byte = [0u8; 1];
+        while conn.read_exact(&mut byte).await.is_ok() {
+            seen.push(byte[0]);
+            if seen.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&seen).into_owned();
+        let len = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        conn.read_exact(&mut body).await.unwrap();
+        conn.write_all(response.as_bytes()).await.unwrap();
+        let _ = tx.send(format!("{head}{}", String::from_utf8_lossy(&body)));
+    }
+
+    async fn fake(response: &'static str) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(serve_once(listener, response, tx));
+        (format!("http://{addr}/helix/x"), rx)
+    }
+
+    const NO_CONTENT: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+
+    #[tokio::test]
+    async fn send_chat_message_posts_json_and_returns_message_id() {
+        let body = r#"{"data":[{"message_id":"m-1","is_sent":true,"drop_reason":null}]}"#;
+        let res: &'static str = Box::leak(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_boxed_str(),
+        );
+        let (url, rx) = fake(res).await;
+
+        let id = within(
+            "send",
+            send_chat_message_to(&url, "b1", "s1", "https://store/x", "tok", "cid"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(id, "m-1");
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("POST /helix/x "), "{req}");
+        assert!(req.contains("Bearer tok") && req.contains("cid"), "{req}");
+        let sent: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"broadcaster_id": "b1", "sender_id": "s1", "message": "https://store/x"})
+        );
+    }
+
+    #[tokio::test]
+    async fn send_chat_message_errors_with_drop_reason_when_not_sent() {
+        let body = r#"{"data":[{"message_id":"","is_sent":false,"drop_reason":{"code":"msg_duplicate","message":"dup"}}]}"#;
+        let res: &'static str = Box::leak(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_boxed_str(),
+        );
+        let (url, _rx) = fake(res).await;
+
+        let err = within(
+            "send",
+            send_chat_message_to(&url, "b1", "s1", "m", "tok", "cid"),
+        )
+        .await
+        .unwrap_err();
+
+        match &err {
+            HelixWriteError::Dropped { code, message } => {
+                assert_eq!((code.as_str(), message.as_str()), ("msg_duplicate", "dup"));
+            }
+            other => panic!("Dropped のはず: {other:?}"),
+        }
+        assert!(err.to_string().contains("msg_duplicate"));
+    }
+
+    #[tokio::test]
+    async fn pin_uses_put_with_exact_query_and_no_duration() {
+        let (url, rx) = fake(NO_CONTENT).await;
+
+        within(
+            "pin",
+            pins_request(
+                reqwest::Method::PUT,
+                &url,
+                ["b1", "m1", "msg1"],
+                "tok",
+                "cid",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let req = rx.await.unwrap();
+        let line = req.lines().next().unwrap();
+        assert!(line.starts_with("PUT /helix/x?"), "{line}");
+        assert!(line.contains("broadcaster_id=b1"), "{line}");
+        assert!(line.contains("moderator_id=m1"), "{line}");
+        assert!(line.contains("message_id=msg1"), "{line}");
+        assert!(!line.contains("duration_seconds"), "{line}");
+        assert!(req.contains("Bearer tok"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn unpin_uses_delete_with_same_query() {
+        let (url, rx) = fake(NO_CONTENT).await;
+
+        within(
+            "unpin",
+            pins_request(
+                reqwest::Method::DELETE,
+                &url,
+                ["b1", "m1", "msg1"],
+                "tok",
+                "cid",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let line = rx.await.unwrap().lines().next().unwrap().to_string();
+        assert!(line.starts_with("DELETE /helix/x?"), "{line}");
+        assert!(
+            line.contains("broadcaster_id=b1&moderator_id=m1&message_id=msg1"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_and_forbidden_are_reported_as_scope_or_moderator_problems() {
+        for (res, code) in [
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                401,
+            ),
+            ("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", 403),
+        ] {
+            let (url, _rx) = fake(res).await;
+            let err = within(
+                "pin",
+                pins_request(reqwest::Method::PUT, &url, ["b", "m", "x"], "t", "c"),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, HelixWriteError::Forbidden(c) if c == code),
+                "{err:?}"
+            );
+            assert!(err
+                .to_string()
+                .contains("スコープ不足、または bot がモデレーターでない"));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_statuses_carry_status_and_body() {
+        let (url, _rx) = fake("HTTP/1.1 409 Conflict\r\nContent-Length: 7\r\n\r\npinned!").await;
+
+        let err = within(
+            "pin",
+            pins_request(reqwest::Method::PUT, &url, ["b", "m", "x"], "t", "c"),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&err, HelixWriteError::Status { status: 409, body } if body == "pinned!"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn write_endpoints_are_the_documented_helix_urls() {
+        assert_eq!(
+            super::TWITCH_CHAT_MESSAGES_API_URL,
+            "https://api.twitch.tv/helix/chat/messages"
+        );
+        assert_eq!(
+            super::TWITCH_CHAT_PINS_API_URL,
+            "https://api.twitch.tv/helix/chat/pins"
+        );
     }
 }

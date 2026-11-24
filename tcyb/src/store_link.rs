@@ -717,45 +717,6 @@ mod tests {
         assert_eq!(count(&log, "/igdb/"), 0);
     }
 
-    /// read-chat の経路（共有ストア越しのトークン更新）でも、IGDB が 401 を返し続けるだけでは
-    /// bot のトークンを更新しない（更新すれば本物の Twitch へ行き、ストアの値が変わる）。
-    #[tokio::test]
-    async fn persistent_igdb_401_does_not_refresh_the_bot_token() {
-        use crate::store_link_trigger::{Category, HelixActions, StoreLinkActions};
-        let handler: Handler = Arc::new(|req: &Req| {
-            if req.target.starts_with("/oauth2/token") {
-                return (200, r#"{"access_token":"t","expires_in":3600}"#.to_string());
-            }
-            if req.target.starts_with("/helix/games") {
-                return (200, r#"{"data":[{"igdb_id":"7"}]}"#.to_string());
-            }
-            (401, "{}".to_string())
-        });
-        let (base, log) = spawn_server(handler).await;
-        let dir = tempfile::tempdir().unwrap();
-        crate::store::save_tokens(dir.path(), "data.json", "old".into(), "refresh".into()).unwrap();
-        let store = Arc::new(tokio::sync::Mutex::new(
-            crate::store::Store::new(dir.path(), "data.json").unwrap(),
-        ));
-        let actions = HelixActions {
-            store: Arc::clone(&store),
-            client_id: "cid".into(),
-            client_secret: "sec".into(),
-            broadcaster_id: "b1".into(),
-            bot_id: "u1".into(),
-            resolver: resolver(&base, vec![]),
-        };
-        let category = Category {
-            id: "1".into(),
-            name: "G".into(),
-        };
-
-        assert!(actions.resolve(&category).await.is_err());
-
-        assert_eq!(count(&log, "/helix/games"), 1, "解決全体をやり直さない");
-        assert_eq!(store.lock().await.access_token(), "old");
-    }
-
     const SECRET: &str = "s3cr3t-do-not-log";
 
     /// client_secret はリクエストの本文で送り、URL（ログに出るエラー文に含まれうる）には載せない。

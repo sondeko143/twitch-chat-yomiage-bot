@@ -7,7 +7,7 @@ lazy_static! {
     /// プロセス全体で使い回す HTTP クライアント。呼び出しごとに新規生成すると
     /// DNS+TLS ハンドシェイクを払い直すため、コネクションプール/keep-alive を
     /// 共有して再利用する。
-    static ref HTTP_CLIENT: reqwest::Client = build_http_client(TWITCH_API_HOST);
+    pub(crate) static ref HTTP_CLIENT: reqwest::Client = build_http_client(TWITCH_API_HOST);
 }
 
 /// 共有 HTTP クライアントを組む。`retry_host` は張り直しを許すホスト。
@@ -47,6 +47,7 @@ const TWITCH_API_HOST: &str = "api.twitch.tv";
 pub(crate) const TWITCH_USERS_API_URL: &str = formatcp!("https://{}/helix/users", TWITCH_API_HOST);
 const TWITCH_BANS_API_URL: &str = formatcp!("https://{}/helix/moderation/bans", TWITCH_API_HOST);
 const TWITCH_CHATTERS_API_URL: &str = formatcp!("https://{}/helix/chat/chatters", TWITCH_API_HOST);
+pub(crate) const TWITCH_GAMES_API_URL: &str = formatcp!("https://{}/helix/games", TWITCH_API_HOST);
 const TWITCH_FOLLOWED_API_URL: &str =
     formatcp!("https://{}/helix/channels/followed", TWITCH_API_HOST);
 const TWITCH_SUB_EVENT_API_URL: &str =
@@ -334,6 +335,45 @@ pub async fn get_followed(
         .json()
         .await?;
     Ok(res)
+}
+
+/// Get Games の応答のうち使う部分。
+#[derive(Deserialize)]
+struct GamesResponse {
+    #[serde(default)]
+    data: Vec<GameData>,
+}
+
+#[derive(Deserialize)]
+struct GameData {
+    /// IGDB 上の ID。IGDB に載っていないカテゴリでは空文字列。
+    #[serde(default)]
+    igdb_id: String,
+}
+
+/// カテゴリ ID（Get Games の `id`）に対応する IGDB の ID を引く。
+/// カテゴリが無い、または `igdb_id` が空なら `None`。
+pub(crate) async fn get_game_igdb_id_from(
+    url: &str,
+    category_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<Option<String>, reqwest::Error> {
+    let res: GamesResponse = HTTP_CLIENT
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[("id", category_id)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(res
+        .data
+        .into_iter()
+        .map(|g| g.igdb_id)
+        .find(|id| !id.is_empty()))
 }
 
 #[derive(Serialize, Debug, PartialEq)]

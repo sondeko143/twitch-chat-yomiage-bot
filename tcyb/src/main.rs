@@ -13,6 +13,8 @@ mod paths;
 mod profiling;
 mod settings;
 mod store;
+#[allow(dead_code)] // 呼び出しは EventSub 処理（後続 task）で配線する
+mod store_link;
 mod yomiage;
 use anyhow::Result;
 use clap::{Parser, Subcommand};

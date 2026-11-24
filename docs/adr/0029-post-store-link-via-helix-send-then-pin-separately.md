@@ -1,6 +1,6 @@
 # 0029. ストアリンクは Helix の Send Chat Message で投稿し、Pin Chat Message で期間なしにピン留めする
 
-- Status: Proposed
+- Status: Accepted
 - 効力: 制約
 - Date: 2026-11-24
 - Related: [ストアリンクのピン留め spec](../superpowers/specs/2026-11-24-tcyb-pin-game-store-link-design.md), [ADR-0026](0026-receive-sub-events-via-chat-notification.md)

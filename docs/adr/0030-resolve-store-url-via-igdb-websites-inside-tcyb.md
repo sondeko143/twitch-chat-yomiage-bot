@@ -1,6 +1,6 @@
 # 0030. ストア URL は Twitch のゲームの IGDB ID から IGDB websites を引いて決め、その問い合わせは tcyb 内に持つ
 
-- Status: Proposed
+- Status: Accepted
 - 効力: 既定
 - Date: 2026-11-24
 - Related: [ストアリンクのピン留め spec](../superpowers/specs/2026-11-24-tcyb-pin-game-store-link-design.md), [ADR-0002](0002-extract-igdb-as-separate-crate.md), [ADR-0003](0003-duplicate-auth-headers.md)

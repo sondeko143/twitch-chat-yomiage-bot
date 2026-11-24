@@ -41,15 +41,16 @@ where
 /// 401 でも、呼び出しに使ったトークンから既に差し替わっていれば（他方が更新済み）
 /// 追加のリフレッシュはせず、そのトークンで 1 回だけ再試行する。リフレッシュは
 /// 最大 1 回（ADR-0021）。
-async fn with_shared_token_refresh<T, F, Fut>(
+pub(crate) async fn with_shared_token_refresh<T, E, F, Fut>(
     store: &SharedStore,
     client_id: &str,
     client_secret: &str,
     mut call: F,
 ) -> anyhow::Result<T>
 where
+    E: Unauthorized,
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<T, reqwest::Error>>,
+    Fut: std::future::Future<Output = Result<T, E>>,
 {
     let mut refreshed = false;
     loop {
@@ -57,7 +58,7 @@ where
         match call(used.clone()).await {
             Ok(value) => return Ok(value),
             Err(err) => {
-                if err.status() == Some(reqwest::StatusCode::UNAUTHORIZED) && !refreshed {
+                if err.is_unauthorized() && !refreshed {
                     warn!("refresh token: {}", err);
                     let mut guard = store.lock().await;
                     if guard.access_token() == used {
@@ -69,6 +70,17 @@ where
                 }
             }
         }
+    }
+}
+
+/// トークンの鮮度で直りうる失敗（HTTP 401）かを判定できるエラー。
+pub(crate) trait Unauthorized: std::error::Error + Send + Sync + 'static {
+    fn is_unauthorized(&self) -> bool;
+}
+
+impl Unauthorized for reqwest::Error {
+    fn is_unauthorized(&self) -> bool {
+        self.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
     }
 }
 

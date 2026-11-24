@@ -51,6 +51,8 @@ pub(crate) const TWITCH_GAMES_API_URL: &str = formatcp!("https://{}/helix/games"
 const TWITCH_CHAT_MESSAGES_API_URL: &str =
     formatcp!("https://{}/helix/chat/messages", TWITCH_API_HOST);
 const TWITCH_CHAT_PINS_API_URL: &str = formatcp!("https://{}/helix/chat/pins", TWITCH_API_HOST);
+const TWITCH_CHANNELS_API_URL: &str = formatcp!("https://{}/helix/channels", TWITCH_API_HOST);
+const TWITCH_STREAMS_API_URL: &str = formatcp!("https://{}/helix/streams", TWITCH_API_HOST);
 const TWITCH_FOLLOWED_API_URL: &str =
     formatcp!("https://{}/helix/channels/followed", TWITCH_API_HOST);
 const TWITCH_SUB_EVENT_API_URL: &str =
@@ -379,6 +381,105 @@ pub(crate) async fn get_game_igdb_id_from(
         .find(|id| !id.is_empty()))
 }
 
+#[derive(Deserialize)]
+struct ChannelsResponse {
+    #[serde(default)]
+    data: Vec<ChannelData>,
+}
+
+#[derive(Deserialize)]
+struct ChannelData {
+    #[serde(default)]
+    game_id: String,
+    #[serde(default)]
+    game_name: String,
+}
+
+/// Get Channel Information で配信者の今のカテゴリ（ID, 名前）を引く。
+/// カテゴリ未設定なら ID は空文字列。チャンネルが返らなければ `None`。
+pub(crate) async fn get_channel_category(
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<Option<(String, String)>, reqwest::Error> {
+    get_channel_category_from(
+        TWITCH_CHANNELS_API_URL,
+        broadcaster_id,
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn get_channel_category_from(
+    url: &str,
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<Option<(String, String)>, reqwest::Error> {
+    let res: ChannelsResponse = HTTP_CLIENT
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[("broadcaster_id", broadcaster_id)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(res
+        .data
+        .into_iter()
+        .next()
+        .map(|c| (c.game_id, c.game_name)))
+}
+
+#[derive(Deserialize)]
+struct StreamsResponse {
+    #[serde(default)]
+    data: Vec<StreamData>,
+}
+
+#[derive(Deserialize)]
+struct StreamData {
+    #[serde(default, rename = "type")]
+    type_: String,
+}
+
+/// Get Streams で配信者が今配信中（`type` が `live`）かを調べる。
+pub(crate) async fn is_stream_live(
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<bool, reqwest::Error> {
+    is_stream_live_from(
+        TWITCH_STREAMS_API_URL,
+        broadcaster_id,
+        access_token,
+        client_id,
+    )
+    .await
+}
+
+async fn is_stream_live_from(
+    url: &str,
+    broadcaster_id: &str,
+    access_token: &str,
+    client_id: &str,
+) -> Result<bool, reqwest::Error> {
+    let res: StreamsResponse = HTTP_CLIENT
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(auth_headers(access_token, client_id))
+        .query(&[("user_id", broadcaster_id)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(res.data.iter().any(|s| s.type_ == "live"))
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 pub struct EventSubSubscription {
     #[serde(rename = "type")]
@@ -397,17 +498,19 @@ pub struct EventSubTransport {
 /// セッション開始時に購読する EventSub の一覧を組む。
 ///
 /// `broadcaster_id` は設定の `channel` から解決した配信者の ID、`bot_id` は bot
-/// アカウントの ID（moderator / 読み取りユーザ）。
+/// アカウントの ID（moderator / 読み取りユーザ）。`store_link` が真なら、ストアリンクの
+/// きっかけ（配信の開始・終了、カテゴリの変更）も購読する。
 pub fn desired_subscriptions(
     broadcaster_id: &str,
     bot_id: &str,
     session_id: &str,
+    store_link: bool,
 ) -> Vec<EventSubSubscription> {
     let transport = || EventSubTransport {
         method: "websocket",
         session_id: session_id.to_string(),
     };
-    vec![
+    let mut subs = vec![
         EventSubSubscription {
             type_: "channel.follow",
             version: "2",
@@ -432,7 +535,24 @@ pub fn desired_subscriptions(
             }),
             transport: transport(),
         },
-    ]
+    ];
+    if store_link {
+        // stream.offline は「配信中か」を追うためだけに購読する（オフライン中の
+        // channel.update では投稿しない）。
+        for (type_, version) in [
+            ("stream.online", "1"),
+            ("channel.update", "2"),
+            ("stream.offline", "1"),
+        ] {
+            subs.push(EventSubSubscription {
+                type_,
+                version,
+                condition: serde_json::json!({ "broadcaster_user_id": broadcaster_id }),
+                transport: transport(),
+            });
+        }
+    }
+    subs
 }
 
 pub async fn sub_event(
@@ -456,7 +576,6 @@ pub async fn sub_event(
 /// Send Chat Message / Pin / Unpin の失敗。401 / 403 は呼び出し側が
 /// 「スコープ不足、または bot がモデレーターでない」と分かるよう別枠にする。
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code)] // Task 4 で read-chat から使う
 pub(crate) enum HelixWriteError {
     #[error("HTTP {0}: スコープ不足、または bot がモデレーターでない")]
     Forbidden(u16),
@@ -468,6 +587,14 @@ pub(crate) enum HelixWriteError {
     EmptyResponse,
     #[error(transparent)]
     Request(#[from] reqwest::Error),
+}
+
+/// 401 はトークン切れでも返るので、共有ストアのトークン更新（1 回まで）の対象にする。
+/// 403 は更新しても直らないので対象外。
+impl crate::chat::Unauthorized for HelixWriteError {
+    fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Forbidden(401))
+    }
 }
 
 /// 2xx 以外を `HelixWriteError` にして返す。
@@ -517,7 +644,6 @@ struct DropReason {
 
 /// bot アカウントで本文を投稿し、送られたメッセージの ID を返す。
 /// `is_sent` が false（Twitch が捨てた）ならエラー。
-#[allow(dead_code)] // Task 4 で read-chat から使う
 pub(crate) async fn send_chat_message(
     broadcaster_id: &str,
     sender_id: &str,
@@ -575,7 +701,6 @@ async fn send_chat_message_to(
 }
 
 /// 投稿済みメッセージをピン留めする（`duration_seconds` は付けない）。
-#[allow(dead_code)] // Task 4 で read-chat から使う
 pub(crate) async fn pin_chat_message(
     broadcaster_id: &str,
     moderator_id: &str,
@@ -594,7 +719,6 @@ pub(crate) async fn pin_chat_message(
 }
 
 /// ピン留めを外す。
-#[allow(dead_code)] // Task 4 で read-chat から使う
 pub(crate) async fn unpin_chat_message(
     broadcaster_id: &str,
     moderator_id: &str,
@@ -649,8 +773,8 @@ fn auth_headers(access_token: &str, client_id: &str) -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_http_client, desired_subscriptions, get_chatters_from, get_user_from, pins_request,
-        send_chat_message_to, HelixWriteError,
+        build_http_client, desired_subscriptions, get_channel_category_from, get_chatters_from,
+        get_user_from, is_stream_live_from, pins_request, send_chat_message_to, HelixWriteError,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -880,9 +1004,129 @@ mod tests {
         assert!(err.is_timeout(), "{err:?}");
     }
 
+    /// ストアリンク有効時は従来の 3 種の後ろに、配信の開始・終了とチャンネル情報の更新が足される。
+    #[test]
+    fn store_link_adds_stream_online_offline_and_channel_update() {
+        let base = desired_subscriptions("chan1", "bot1", "sess", false);
+        let subs = desired_subscriptions("chan1", "bot1", "sess", true);
+
+        assert_eq!(subs[..base.len()], base[..]);
+        let added: Vec<_> = subs[base.len()..]
+            .iter()
+            .map(|s| (s.type_, s.version, s.condition.clone()))
+            .collect();
+        assert_eq!(
+            added,
+            vec![
+                (
+                    "stream.online",
+                    "1",
+                    json!({"broadcaster_user_id": "chan1"})
+                ),
+                (
+                    "channel.update",
+                    "2",
+                    json!({"broadcaster_user_id": "chan1"})
+                ),
+                (
+                    "stream.offline",
+                    "1",
+                    json!({"broadcaster_user_id": "chan1"})
+                ),
+            ]
+        );
+        assert!(subs
+            .iter()
+            .all(|s| s.transport.method == "websocket" && s.transport.session_id == "sess"));
+    }
+
+    fn json_response(body: &str) -> &'static str {
+        Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    #[tokio::test]
+    async fn channel_category_comes_from_get_channel_information() {
+        let (url, rx) =
+            fake(json_response(r#"{"data":[{"broadcaster_id":"b1","game_id":"33214","game_name":"Fortnite","title":"t"}]}"#)).await;
+
+        let got = within(
+            "get_channel_category",
+            get_channel_category_from(&url, "b1", "tok", "cid"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got, Some(("33214".to_string(), "Fortnite".to_string())));
+        let req = rx.await.unwrap();
+        assert!(req.starts_with("GET /helix/x?broadcaster_id=b1 "), "{req}");
+        assert!(req.contains("Bearer tok"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn channel_without_data_has_no_category() {
+        let (url, _rx) = fake(json_response(r#"{"data":[]}"#)).await;
+
+        let got = within(
+            "get_channel_category",
+            get_channel_category_from(&url, "b1", "tok", "cid"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn stream_is_live_only_when_get_streams_returns_a_live_stream() {
+        for (body, live) in [
+            (r#"{"data":[{"user_id":"b1","type":"live"}]}"#, true),
+            (r#"{"data":[]}"#, false),
+        ] {
+            let (url, rx) = fake(json_response(body)).await;
+
+            let got = within(
+                "is_stream_live",
+                is_stream_live_from(&url, "b1", "tok", "cid"),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(got, live, "{body}");
+            let req = rx.await.unwrap();
+            assert!(req.starts_with("GET /helix/x?user_id=b1 "), "{req}");
+        }
+    }
+
+    /// 401 だけがトークン更新（1 回）の対象。403 は更新しても直らない。
+    #[test]
+    fn only_401_write_errors_trigger_a_token_refresh() {
+        use crate::chat::Unauthorized;
+        assert!(HelixWriteError::Forbidden(401).is_unauthorized());
+        assert!(!HelixWriteError::Forbidden(403).is_unauthorized());
+        assert!(!HelixWriteError::EmptyResponse.is_unauthorized());
+    }
+
+    #[test]
+    fn read_endpoints_are_the_documented_helix_urls() {
+        assert_eq!(
+            super::TWITCH_CHANNELS_API_URL,
+            "https://api.twitch.tv/helix/channels"
+        );
+        assert_eq!(
+            super::TWITCH_STREAMS_API_URL,
+            "https://api.twitch.tv/helix/streams"
+        );
+    }
+
     #[test]
     fn subscribes_follow_raid_and_chat_notification_for_the_channel() {
-        let subs = desired_subscriptions("chan1", "bot1", "sess");
+        let subs = desired_subscriptions("chan1", "bot1", "sess", false);
 
         let got: Vec<_> = subs
             .iter()

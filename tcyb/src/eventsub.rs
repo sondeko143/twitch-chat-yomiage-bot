@@ -50,7 +50,10 @@ pub async fn sub_event_client_loop(
     operations: Vec<String>,
     notification_speech: Vec<NotificationSpeech>,
     timeout_sec: u64,
-    sink: Option<NotificationSink>,
+    // 受けた通知の渡し先（モニタ・ストアリンク）。送るだけで処理を待たない
+    sinks: Vec<NotificationSink>,
+    // ストアリンクのきっかけ（stream.online / channel.update / stream.offline）も購読するか
+    store_link: bool,
     // 接続状態の報告。このループが終わる（abort を含む）と捨てられ disconnected になる
     status: Option<LinkStatus>,
 ) -> Result<(), EventSubError> {
@@ -76,7 +79,8 @@ pub async fn sub_event_client_loop(
             &access_token,
             &client_id,
             &notification_speech,
-            sink.as_ref(),
+            &sinks,
+            store_link,
         )
         .await;
         match processed {
@@ -169,7 +173,8 @@ async fn process_message(
     access_token: &str,
     client_id: &str,
     notification_speech: &[NotificationSpeech],
-    sink: Option<&NotificationSink>,
+    sinks: &[NotificationSink],
+    store_link: bool,
 ) -> Result<Option<Vec<String>>, MessageError> {
     if msg.is_ping() {
         debug!("ping");
@@ -193,6 +198,7 @@ async fn process_message(
                     session_id.as_str(),
                     access_token,
                     client_id,
+                    store_link,
                 )
                 .instrument(tracing::info_span!("event_subscribe"))
                 .await?;
@@ -217,9 +223,9 @@ async fn process_message(
                     "received {} notification {}",
                     notification.subscription_type, notification.event
                 );
-                if let Some(sink) = sink {
-                    // 受け側が閉じていても読み上げには影響させない
-                    let _ = sink.send(notification);
+                // 受け側が閉じていても読み上げには影響させない
+                for sink in sinks {
+                    let _ = sink.send(notification.clone());
                 }
                 if let Some(text) = text {
                     vstc::process_command(address, operations, text, None, None, None).await?;
@@ -243,9 +249,10 @@ async fn subscribe_all(
     session_id: &str,
     access_token: &str,
     client_id: &str,
+    store_link: bool,
 ) -> Result<Vec<String>, reqwest::Error> {
     let mut results = Vec::new();
-    for sub in desired_subscriptions(broadcaster_id, user_id, session_id) {
+    for sub in desired_subscriptions(broadcaster_id, user_id, session_id, store_link) {
         let res = sub_event(&sub, access_token, client_id).await.map(drop);
         results.push((sub.type_, res));
     }
@@ -450,7 +457,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             30,
-            None,
+            Vec::new(),
+            false,
             Some(LinkStatus::connecting(hub.clone(), Link::EventSub)),
         ));
 

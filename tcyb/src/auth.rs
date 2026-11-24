@@ -13,7 +13,9 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::net::ToSocketAddrs;
 use std::path::Path;
+use std::sync::Arc;
 use std::{net::SocketAddr, path::PathBuf};
+use tokio::sync::Notify;
 
 /// `auth-code` が要求するスコープ（空白区切り）。
 const SCOPES: &str = "chat:read chat:edit moderator:manage:banned_users channel:moderate moderator:read:chatters moderator:read:followers user:read:follows user:read:chat user:write:chat moderator:manage:chat_messages";
@@ -25,22 +27,26 @@ pub async fn auth_code_grant(
     client_id: &str,
     client_secret: &str,
 ) -> anyhow::Result<()> {
-    let server_t = tokio::spawn(start_server(
-        listen_addr.to_socket_addrs()?.next().unwrap(),
-        ServerState {
-            db_dir: db_dir.to_path_buf(),
-            db_name: db_name.to_string(),
-            client_id: client_id.to_string(),
-            client_secret: client_secret.to_string(),
-            listen_addr: listen_addr.to_string(),
-        },
-    ));
-    if webbrowser::open(&format!("http://{}", listen_addr)).is_ok() {
-        let t = server_t.await?;
-        t.err();
-    } else {
-        server_t.abort();
+    let addr = listen_addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("listen_address を解決できません: {listen_addr}"))?;
+    // ブラウザ起動より前に bind する（起動直後のアクセスが接続拒否にならないように）
+    let listener = bind_listener(addr)?;
+    let done = Arc::new(Notify::new());
+    let state = ServerState {
+        db_dir: db_dir.to_path_buf(),
+        db_name: db_name.to_string(),
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+        listen_addr: listen_addr.to_string(),
+        done: done.clone(),
+    };
+    let url = format!("http://{}", listen_addr);
+    if let Err(err) = webbrowser::open(&url) {
+        warn!("ブラウザを開けませんでした ({err})。手動で {url} を開いてください");
     }
+    serve(listener, state, async move { done.notified().await }).await?;
     Ok(())
 }
 
@@ -70,16 +76,34 @@ struct ServerState {
     client_id: String,
     client_secret: String,
     listen_addr: String,
+    /// トークン保存に成功したら通知し、サーバを終了させる
+    done: Arc<Notify>,
 }
 
-async fn start_server(addr: SocketAddr, state: ServerState) -> Result<(), std::io::Error> {
+/// 子プロセスへ継承されない待受ソケットを作る。
+///
+/// `tokio::net::TcpListener::bind`（mio）は Windows で継承可能なソケットを作るため、
+/// `webbrowser` が起動したブラウザ（未起動時は新規プロセスとして常駐する）にハンドルが
+/// 引き継がれ、tcyb 終了後もポートが塞がり続ける。std の bind は
+/// `WSA_FLAG_NO_HANDLE_INHERIT` 付きで作るので、std で bind してから tokio に渡す。
+fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(listener)
+}
+
+async fn serve(
+    listener: tokio::net::TcpListener,
+    state: ServerState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), std::io::Error> {
     let app = Router::new()
         .route("/", get(auth))
         .route("/callback", get(callback))
         .with_state(state);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
 }
 
 async fn auth(State(state): State<ServerState>) -> impl IntoResponse {
@@ -121,6 +145,7 @@ async fn callback(code: Query<Callback>, State(state): State<ServerState>) -> im
         Ok(_) => {
             let msg = "tokens updated successfully";
             info!("{}", msg);
+            state.done.notify_one();
             (StatusCode::OK, Cow::from(msg))
         }
         Err(err) => {
@@ -148,6 +173,53 @@ async fn obtain_access_token(
 #[cfg(test)]
 mod tests {
     use super::SCOPES;
+
+    /// 待受ソケットが子プロセスへ継承されると、子（auth-code では新規起動したブラウザ）が
+    /// 生きている間ポートが解放されない。listener を閉じた直後に同じポートへ再 bind できること。
+    #[tokio::test]
+    async fn serve_returns_and_releases_port_on_shutdown() {
+        let listener = super::bind_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = super::ServerState {
+            db_dir: Default::default(),
+            db_name: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            listen_addr: addr.to_string(),
+            done: Default::default(),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(super::serve(listener, state, async move {
+            let _ = rx.await;
+        }));
+        tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("serve did not stop after shutdown signal")
+            .unwrap()
+            .unwrap();
+        assert!(std::net::TcpListener::bind(addr).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn listener_is_not_inherited_by_child_processes() {
+        let listener = super::bind_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(listener);
+        let rebind = std::net::TcpListener::bind(addr);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            rebind.is_ok(),
+            "child process kept the port open: {rebind:?}"
+        );
+    }
 
     #[test]
     fn scopes_include_chat_read_for_chat_notification_and_keep_existing() {

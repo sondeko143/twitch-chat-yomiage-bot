@@ -153,7 +153,7 @@ mod tests {
 
     fn chat(n: i64) -> ChatLine {
         ChatLine {
-            received_at: chrono::DateTime::from_timestamp(n, 0).unwrap(),
+            received_at: jiff::Timestamp::from_second(n).unwrap(),
             user_login: format!("u{n}"),
             display_name: format!("U{n}"),
             text: format!("msg {n}"),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// `show-chatters` と `chatters_log` の 1 行（改行なし）。配信者と bot 自身を除いた login を昇順に並べる。
 pub(crate) fn format_chatters_line<'a>(
-    now: chrono::NaiveDateTime,
+    now: jiff::civil::DateTime,
     logins: impl IntoIterator<Item = &'a str>,
     channel_name: &str,
     username: &str,
@@ -18,7 +18,7 @@ pub(crate) fn format_chatters_line<'a>(
         .filter(|name| *name != channel_name && *name != username)
         .collect();
     users.sort_unstable();
-    format!("{},{}", now.format("%Y-%m-%d %H:%M:%S"), users.join(","))
+    format!("{},{}", now.strftime("%Y-%m-%d %H:%M:%S"), users.join(","))
 }
 
 /// 視聴者一覧の追記先。行は `show-chatters` と同じく、配信者と bot 自身を除いた login 名。
@@ -47,7 +47,7 @@ impl ChattersLog {
     /// 1 行追記する。毎回開き直すので、追記先が一時的に失われても戻れば次の呼び出しで書ける。
     pub fn append<'a>(
         &self,
-        at: chrono::NaiveDateTime,
+        at: jiff::civil::DateTime,
         logins: impl IntoIterator<Item = &'a str>,
     ) -> std::io::Result<()> {
         let mut line = format_chatters_line(at, logins, &self.channel, &self.username);
@@ -76,11 +76,8 @@ fn resolve(path: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::{format_chatters_line, ChattersLog};
 
-    fn at(h: u32, mi: u32, s: u32) -> chrono::NaiveDateTime {
-        chrono::NaiveDate::from_ymd_opt(2026, 8, 9)
-            .unwrap()
-            .and_hms_opt(h, mi, s)
-            .unwrap()
+    fn at(h: i8, mi: i8, s: i8) -> jiff::civil::DateTime {
+        jiff::civil::datetime(2026, 8, 9, h, mi, s, 0)
     }
 
     #[test]

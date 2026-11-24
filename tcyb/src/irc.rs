@@ -282,7 +282,7 @@ async fn process_message(
 }
 
 /// 受けたチャットを配信口用の 1 行にする。チャット以外は `None`。
-fn chat_line(message: &IrcMessage, received_at: chrono::DateTime<chrono::Utc>) -> Option<ChatLine> {
+fn chat_line(message: &IrcMessage, received_at: jiff::Timestamp) -> Option<ChatLine> {
     let IrcMessageKind::Chat = message.kind else {
         return None;
     };
@@ -303,7 +303,7 @@ fn chat_line(message: &IrcMessage, received_at: chrono::DateTime<chrono::Utc>) -
 /// チャットをハブへ送る。ハブの送信は購読者の有無や遅れに関係なく待たない。
 fn publish_chat(hub: Option<&FeedHub>, message: &IrcMessage) {
     if let Some(hub) = hub {
-        if let Some(line) = chat_line(message, chrono::Utc::now()) {
+        if let Some(line) = chat_line(message, jiff::Timestamp::now()) {
             hub.send_chat(line);
         }
     }
@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn chat_line_uses_tags_for_display_name_and_color() {
-        let at = chrono::DateTime::from_timestamp(10, 0).unwrap();
+        let at = jiff::Timestamp::from_second(10).unwrap();
         let message = parse_message(
             "@color=#FF0000;display-name=Taro;id=abc :taro!u@u.tmi.twitch.tv PRIVMSG #chan :hi there",
         );
@@ -571,7 +571,7 @@ mod tests {
 
     #[test]
     fn chat_line_falls_back_to_login_and_no_color_when_tags_are_empty() {
-        let at = chrono::DateTime::from_timestamp(10, 0).unwrap();
+        let at = jiff::Timestamp::from_second(10).unwrap();
         let message =
             parse_message("@color=;display-name=;id=abc :taro!u@u.tmi.twitch.tv PRIVMSG #chan :hi");
         let line = chat_line(&message, at).unwrap();
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn chat_line_is_none_for_non_chat_messages() {
-        let at = chrono::DateTime::from_timestamp(10, 0).unwrap();
+        let at = jiff::Timestamp::from_second(10).unwrap();
         assert_eq!(chat_line(&parse_message("PING :tmi.twitch.tv"), at), None);
     }
 

@@ -286,11 +286,11 @@ fn keep_last<T>(items: Vec<T>, cap: usize) -> VecDeque<T> {
 pub(super) mod tests {
     use super::*;
     use crate::feed::ConnectionState;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use serde_json::json;
 
-    pub fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    pub fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     pub fn chat(n: i64) -> ChatLine {

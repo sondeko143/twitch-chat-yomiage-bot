@@ -5,7 +5,7 @@
 
 use super::summary::summarize;
 use crate::eventsub::NotificationEvent;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -27,7 +27,7 @@ pub enum FeedMessage {
 /// チャット 1 件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatLine {
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     pub user_login: String,
     pub display_name: String,
     pub text: String,
@@ -38,7 +38,7 @@ pub struct ChatLine {
 /// EventSub の通知 1 件。`summary` は表示用の 1 行要約、`event` は元の JSON。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotificationLine {
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     pub subscription_type: String,
     pub summary: String,
     pub event: Value,
@@ -59,7 +59,7 @@ impl From<NotificationEvent> for NotificationLine {
 /// 視聴者一覧（全量）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chatters {
-    pub fetched_at: DateTime<Utc>,
+    pub fetched_at: Timestamp,
     pub chatters: Vec<Chatter>,
 }
 
@@ -86,7 +86,7 @@ pub struct Status {
     pub eventsub: ConnectionState,
     /// 視聴者一覧の最終成功時刻。
     #[serde(default)]
-    pub chatters_last_success: Option<DateTime<Utc>>,
+    pub chatters_last_success: Option<Timestamp>,
     /// 視聴者一覧の直近の失敗理由。
     #[serde(default)]
     pub chatters_last_error: Option<String>,
@@ -193,8 +193,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 123_456_789).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::new(secs, 123_456_789).unwrap()
     }
 
     fn chat() -> ChatLine {
@@ -282,6 +282,33 @@ mod tests {
         assert_eq!(value["display_name"], json!("太郎"));
         assert_eq!(value["text"], json!("こんにちは"));
         assert_eq!(value["color"], json!("#FF0000"));
+    }
+
+    /// 時刻は RFC 3339（UTC, `Z`）の文字列で流す。chrono 時代の送信側の書式（ミリ秒区切りの小数・
+    /// オフセット付き）も読める。
+    #[test]
+    fn timestamps_are_rfc3339_strings_and_older_spellings_still_decode() {
+        let value: Value = serde_json::from_str(&FeedMessage::Chat(chat()).to_json()).unwrap();
+        assert_eq!(
+            value["received_at"],
+            json!("1970-01-01T00:00:01.123456789Z")
+        );
+
+        for (text, secs, nanos) in [
+            ("1970-01-01T00:00:01.500Z", 1, 500_000_000),
+            ("1970-01-01T09:00:01+09:00", 1, 0),
+        ] {
+            let mut v = value.clone();
+            v["received_at"] = json!(text);
+            let FeedMessage::Chat(c) = FeedMessage::from_json(&v.to_string()).unwrap() else {
+                panic!("chat として読めるはず");
+            };
+            assert_eq!(
+                c.received_at,
+                Timestamp::new(secs, nanos).unwrap(),
+                "{text}"
+            );
+        }
     }
 
     #[test]

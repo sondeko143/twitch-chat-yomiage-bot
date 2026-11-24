@@ -171,12 +171,12 @@ impl FeedReceiver {
 mod tests {
     use super::*;
     use crate::feed::message::{Chatter, ConnectionState};
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use serde_json::json;
     use std::time::Duration;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(secs).unwrap()
     }
 
     fn chat(n: i64) -> ChatLine {
@@ -363,11 +363,11 @@ mod tests {
         let mut seen: Vec<i64> = snap
             .chats
             .iter()
-            .map(|c| c.received_at.timestamp())
+            .map(|c| c.received_at.as_second())
             .collect();
         while let Ok(msg) = rx.rx.try_recv() {
             match msg {
-                FeedMessage::Chat(c) => seen.push(c.received_at.timestamp()),
+                FeedMessage::Chat(c) => seen.push(c.received_at.as_second()),
                 other => panic!("unexpected {other:?}"),
             }
         }

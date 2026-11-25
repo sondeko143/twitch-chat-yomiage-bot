@@ -7,6 +7,7 @@ mod eventsub;
 mod feed;
 mod feed_server;
 mod irc;
+mod listener;
 mod monitor;
 mod notification;
 mod paths;

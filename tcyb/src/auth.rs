@@ -80,16 +80,10 @@ struct ServerState {
     done: Arc<Notify>,
 }
 
-/// 子プロセスへ継承されない待受ソケットを作る。
-///
-/// `tokio::net::TcpListener::bind`（mio）は Windows で継承可能なソケットを作るため、
-/// `webbrowser` が起動したブラウザ（未起動時は新規プロセスとして常駐する）にハンドルが
-/// 引き継がれ、tcyb 終了後もポートが塞がり続ける。std の bind は
-/// `WSA_FLAG_NO_HANDLE_INHERIT` 付きで作るので、std で bind してから tokio に渡す。
+/// ブラウザ未起動時に `webbrowser` が新規起動したブラウザは常駐するので、
+/// 継承されないソケットで待ち受ける（[`crate::listener::bind`] 参照）。
 fn bind_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
-    let listener = std::net::TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    tokio::net::TcpListener::from_std(listener)
+    crate::listener::bind(addr)
 }
 
 async fn serve(

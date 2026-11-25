@@ -23,8 +23,9 @@ pub const FEED_PATH: &str = "/feed";
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `127.0.0.1:<port>` だけで待ち受ける（`0.0.0.0` や名前解決はしない）。
+/// translate_command の子プロセスにポートを握られないよう、継承されないソケットで待ち受ける。
 pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
-    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
+    crate::listener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
 /// 待ち受けを始めて配信口を別タスクで動かす。bind に失敗したら警告して `None`
@@ -238,6 +239,28 @@ mod tests {
         let listener = bind(0).await.unwrap();
         let addr = listener.local_addr().unwrap();
         assert_eq!(addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+    }
+
+    /// read-chat は translate_command を子プロセスで起動する。待受ソケットが継承されると、
+    /// 子が生きている間は listener を閉じてもポートが解放されない。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn listener_is_not_inherited_by_child_processes() {
+        let listener = bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        drop(listener);
+        let rebind = std::net::TcpListener::bind(addr);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            rebind.is_ok(),
+            "child process kept the port open: {rebind:?}"
+        );
     }
 
     #[tokio::test]

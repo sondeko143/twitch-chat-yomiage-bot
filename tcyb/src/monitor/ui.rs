@@ -5,6 +5,7 @@ use super::state::{LinkState, MonitorState, Pane};
 use crate::feed::{ChatLine, Chatter, ConnectionState, NotificationLine, Status};
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -37,7 +38,7 @@ pub fn draw(frame: &mut Frame, state: &mut MonitorState) {
         Pane::Chat,
         chat_area,
         chat_title,
-        |s, top, n| s.chats().iter().skip(top).take(n).map(chat_line).collect(),
+        |s, width| s.chats().iter().map(|c| chat_lines(c, width)).collect(),
     );
     let notification_title = format!("通知 ({})", state.notifications().len());
     draw_pane(
@@ -46,12 +47,10 @@ pub fn draw(frame: &mut Frame, state: &mut MonitorState) {
         Pane::Notifications,
         notification_area,
         notification_title,
-        |s, top, n| {
+        |s, _| {
             s.notifications()
                 .iter()
-                .skip(top)
-                .take(n)
-                .map(notification_line)
+                .map(|n| vec![notification_line(n)])
                 .collect()
         },
     );
@@ -65,13 +64,11 @@ pub fn draw(frame: &mut Frame, state: &mut MonitorState) {
         Pane::Chatters,
         right,
         chatters_title,
-        |s, top, n| {
+        |s, _| {
             s.chatters()
                 .unwrap_or_default()
                 .into_iter()
-                .skip(top)
-                .take(n)
-                .map(|(c, is_new)| chatter_line(c, is_new))
+                .map(|(c, is_new)| vec![chatter_line(c, is_new)])
                 .collect()
         },
     );
@@ -80,18 +77,21 @@ pub fn draw(frame: &mut Frame, state: &mut MonitorState) {
     frame.render_widget(Paragraph::new(footer_line(state)), footer_area);
 }
 
-/// 枠付きの 1 欄を描く。`rows(state, top, height)` が表示する行を返す。
+/// 枠付きの 1 欄を描く。`items(state, width)` は全項目を、項目ごとの表示行の列で返す。
 fn draw_pane(
     frame: &mut Frame,
     state: &mut MonitorState,
     pane: Pane,
     area: Rect,
     title: String,
-    rows: impl FnOnce(&MonitorState, usize, usize) -> Vec<Line<'static>>,
+    items: impl FnOnce(&MonitorState, usize) -> Vec<Vec<Line<'static>>>,
 ) {
     let block = Block::bordered();
-    let height = usize::from(block.inner(area).height);
+    let inner = block.inner(area);
+    let height = usize::from(inner.height);
+    let items = items(state, usize::from(inner.width));
     state.set_viewport(pane, height);
+    state.set_item_rows(pane, items.iter().map(Vec::len).collect());
 
     let mut title = title;
     if pane != Pane::Chatters && state.is_scrolled(pane) {
@@ -103,7 +103,12 @@ fn draw_pane(
         Style::new()
     };
     let block = block.title(title).border_style(border);
-    let lines = rows(state, state.top(pane), height);
+    let lines: Vec<_> = items
+        .into_iter()
+        .flatten()
+        .skip(state.top(pane))
+        .take(height)
+        .collect();
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -117,19 +122,51 @@ fn dim(text: String) -> Span<'static> {
     Span::styled(text, Style::new().fg(Color::DarkGray))
 }
 
-fn chat_line(chat: &ChatLine) -> Line<'static> {
+/// `spans` を表示幅 `width` に収まるよう折り返す。2 行目以降は `indent` 桁下げる
+/// （幅に余裕がなければ下げない）。空白で区切らない日本語が主なので、単語ではなく
+/// 文字の境目で折り返す。
+fn wrap(spans: &[Span<'static>], width: usize, indent: usize) -> Vec<Line<'static>> {
+    let indent = if indent * 2 <= width { indent } else { 0 };
+    let mut rows = Vec::new();
+    let mut row = Line::default();
+    let mut row_start = 0;
+    let mut used = 0;
+    for span in spans {
+        let mut piece = String::new();
+        for grapheme in span.styled_graphemes(Style::new()) {
+            let symbol_width = usize::from(grapheme.symbol.cell_width());
+            if used > row_start && used + symbol_width > width {
+                row.push_span(Span::styled(std::mem::take(&mut piece), span.style));
+                rows.push(std::mem::replace(&mut row, Line::from(" ".repeat(indent))));
+                row_start = indent;
+                used = indent;
+            }
+            piece.push_str(grapheme.symbol);
+            used += symbol_width;
+        }
+        row.push_span(Span::styled(piece, span.style));
+    }
+    rows.push(row);
+    rows
+}
+
+/// コメント 1 件を折り返した表示行。続きの行は名前の位置に揃える。
+fn chat_lines(chat: &ChatLine, width: usize) -> Vec<Line<'static>> {
     let name_style = chat
         .color
         .as_deref()
         .and_then(|c| Color::from_str(c).ok())
         .map_or_else(Style::new, |c| Style::new().fg(c))
         .add_modifier(Modifier::BOLD);
-    Line::from(vec![
-        dim(format!("{} ", local_time(chat.received_at))),
+    let time = dim(format!("{} ", local_time(chat.received_at)));
+    let indent = time.width();
+    let spans = [
+        time,
         Span::styled(chat.display_name.clone(), name_style),
         Span::raw(": "),
         Span::raw(chat.text.clone()),
-    ])
+    ];
+    wrap(&spans, width, indent)
 }
 
 fn notification_line(n: &NotificationLine) -> Line<'static> {
@@ -270,7 +307,7 @@ mod tests {
                         continue;
                     }
                     let symbol = buffer[(x, y)].symbol();
-                    skip = Span::raw(symbol).width().saturating_sub(1);
+                    skip = symbol.cell_width().saturating_sub(1);
                     line.push_str(symbol);
                 }
                 line
@@ -485,10 +522,117 @@ mod tests {
         assert_ne!(buffer[(0, 0)].fg, Color::Yellow);
     }
 
+    fn state_with_texts(texts: &[&str]) -> MonitorState {
+        let mut state = MonitorState::new(100);
+        state.apply(FeedMessage::Snapshot(Snapshot {
+            chats: (1..)
+                .zip(texts)
+                .map(|(n, text)| ChatLine {
+                    text: (*text).into(),
+                    ..chat(n)
+                })
+                .collect(),
+            ..Snapshot::default()
+        }));
+        state
+    }
+
+    /// コメント欄の枠の内側を行ごとに返す（右端の空白は落とす）。
+    fn chat_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        lines(terminal)
+            .iter()
+            .skip(1)
+            .take_while(|l| l.starts_with('│'))
+            .map(|l| l.split('│').nth(1).unwrap().trim_end().to_string())
+            .collect()
+    }
+
+    /// 折り返された行を 1 つに繋ぎ直す。
+    fn joined(rows: &[String]) -> String {
+        rows.iter().map(|r| r.trim_start()).collect()
+    }
+
+    #[test]
+    fn long_comment_is_wrapped_and_shown_in_full_at_any_width() {
+        // 全角・半角・濁点付き半角カナ（2 セル）・絵文字を混ぜ、折り返し位置をずらす
+        let text = "とても長いコメントabc、ｶﾞｷﾞｸﾞと👍🏻を混ぜて途中で切れないことを確かめる。".repeat(2);
+        for width in 20..=100 {
+            let mut state = state_with_texts(&[&text]);
+            let terminal = render(&mut state, width, 60);
+            let shown = joined(&chat_rows(&terminal));
+            assert!(shown.ends_with(&text), "width={width}\n{shown}");
+        }
+    }
+
+    #[test]
+    fn continuation_rows_are_indented_to_the_name_column() {
+        let mut state = state_with_texts(&[&"あ".repeat(60), "次"]);
+        let terminal = render(&mut state, 80, 20);
+        let rows = chat_rows(&terminal);
+        // 欄の幅は 58。"HH:MM:SS " の 9 桁を空けて続きを置く
+        assert!(rows[0].contains("ユーザー1: あ"), "{rows:?}");
+        assert_eq!(rows[1], format!("{}{}", " ".repeat(9), "あ".repeat(24)));
+        assert!(rows[2].starts_with(&format!("{}あ", " ".repeat(9))));
+        assert!(rows[3].ends_with("ユーザー2: 次"), "{rows:?}");
+    }
+
+    #[test]
+    fn name_color_does_not_leak_into_wrapped_text() {
+        let mut state = MonitorState::new(10);
+        state.apply(FeedMessage::Chat(ChatLine {
+            text: "あ".repeat(60),
+            color: Some("#FF0000".into()),
+            ..chat(1)
+        }));
+        let terminal = render(&mut state, 80, 20);
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(10, 1)].symbol(), "ユ");
+        assert_eq!(buffer[(10, 1)].fg, Color::Rgb(255, 0, 0));
+        assert_eq!(buffer[(10, 2)].symbol(), "あ");
+        assert_eq!(buffer[(10, 2)].fg, Color::Reset);
+    }
+
+    #[test]
+    fn following_shows_the_end_of_a_wrapped_latest_comment() {
+        let long = format!("{}おわり", "あ".repeat(100));
+        let mut texts = vec!["短い"; 20];
+        texts.push(&long);
+        let mut state = state_with_texts(&texts);
+        let terminal = render(&mut state, 80, 20);
+        let rows = chat_rows(&terminal);
+        assert!(rows.last().unwrap().ends_with("おわり"), "{rows:?}");
+    }
+
+    #[test]
+    fn comment_taller_than_the_pane_can_be_read_by_scrolling_row_by_row() {
+        let text: String = (0..500)
+            .map(|n| char::from_u32(0x4E00 + n).unwrap())
+            .collect();
+        let mut state = state_with_texts(&[&text]);
+        render(&mut state, 80, 20);
+        state.scroll_pages(-100);
+        let mut shown = chat_rows(&render(&mut state, 80, 20));
+        assert!(shown[0].contains("ユーザー1: 一"), "{shown:?}");
+        while state.is_scrolled(Pane::Chat) {
+            state.scroll_by(1);
+            let rows = chat_rows(&render(&mut state, 80, 20));
+            assert_eq!(
+                rows[..rows.len() - 1],
+                shown[shown.len() - rows.len() + 1..]
+            );
+            shown.push(rows.last().unwrap().clone());
+        }
+        assert!(joined(&shown).ends_with(&text), "{shown:?}");
+    }
+
     #[test]
     fn tiny_terminal_does_not_panic() {
         let mut state = connected_state();
         render(&mut state, 5, 3);
         render(&mut state, 1, 1);
+        let mut state = state_with_texts(&["全角の長いコメント"]);
+        for width in 0..12 {
+            render(&mut state, width, 8);
+        }
     }
 }

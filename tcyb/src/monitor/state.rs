@@ -49,11 +49,58 @@ pub enum LinkState {
     },
 }
 
+/// 項目の中の表示行。折り返しで 1 項目が複数行になりうるため、通し行番号ではなく
+/// この組で持ち、古い項目が消えても端末の幅が変わっても同じ項目を指し続ける。
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    item: usize,
+    row: usize,
+}
+
 /// 1 つの欄の表示位置。`top` が `None` のときは追従（最新を表示）している。
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Scroll {
-    top: Option<usize>,
+    top: Option<Position>,
     height: usize,
+    /// 各項目の表示行数。まだ描画していない項目は含まず、1 行とみなす。
+    item_rows: Vec<usize>,
+}
+
+impl Scroll {
+    fn rows_of(&self, item: usize) -> usize {
+        self.item_rows.get(item).copied().unwrap_or(1)
+    }
+
+    /// 先頭から `items` 件ぶんの表示行数。
+    fn rows_before(&self, items: usize) -> usize {
+        (0..items).map(|i| self.rows_of(i)).sum()
+    }
+
+    fn row_at(&self, position: Position) -> usize {
+        let last_row = self.rows_of(position.item).saturating_sub(1);
+        self.rows_before(position.item) + position.row.min(last_row)
+    }
+
+    fn position_at(&self, row: usize) -> Position {
+        let mut position = Position { item: 0, row };
+        while position.row >= self.rows_of(position.item) {
+            position.row -= self.rows_of(position.item);
+            position.item += 1;
+        }
+        position
+    }
+
+    /// 先頭の `items` 件が消えたぶんを詰める。
+    fn drop_front(&mut self, items: usize) {
+        self.item_rows.drain(..items.min(self.item_rows.len()));
+        if let Some(top) = &mut self.top {
+            *top = match top.item.checked_sub(items) {
+                Some(item) => Position { item, ..*top },
+                // 見ていた項目ごと消えたら、残っている最古の行を見せる
+                None => Position { item: 0, row: 0 },
+            };
+        }
+    }
 }
 
 /// monitor の表示状態。
@@ -84,7 +131,7 @@ impl MonitorState {
             warning: None,
             baseline: None,
             focus: Pane::Chat,
-            scrolls: [Scroll::default(); 3],
+            scrolls: Default::default(),
         }
     }
 
@@ -139,11 +186,11 @@ impl MonitorState {
             FeedMessage::Snapshot(snapshot) => self.apply_snapshot(snapshot),
             FeedMessage::Chat(chat) => {
                 let evicted = push_bounded(&mut self.chats, chat, self.history_size);
-                self.shift_scroll(Pane::Chat, evicted);
+                self.scrolls[Pane::Chat.index()].drop_front(evicted);
             }
             FeedMessage::Notification(n) => {
                 let evicted = push_bounded(&mut self.notifications, n, self.history_size);
-                self.shift_scroll(Pane::Notifications, evicted);
+                self.scrolls[Pane::Notifications.index()].drop_front(evicted);
             }
             FeedMessage::Chatters(chatters) => self.set_chatters(Some(chatters)),
             FeedMessage::Status(status) => self.status = status,
@@ -210,12 +257,25 @@ impl MonitorState {
         self.scrolls[pane.index()].height = height;
     }
 
-    /// 欄の先頭に表示する項目の位置。
+    /// 各項目の表示行数を記録する（描画時に呼ぶ）。
+    pub fn set_item_rows(&mut self, pane: Pane, rows: Vec<usize>) {
+        self.scrolls[pane.index()].item_rows = rows;
+    }
+
+    /// 末尾まで下げたときに欄の先頭に来る行。
+    fn max_top(&self, pane: Pane) -> usize {
+        let scroll = &self.scrolls[pane.index()];
+        scroll
+            .rows_before(self.len(pane))
+            .saturating_sub(scroll.height)
+    }
+
+    /// 欄の先頭に表示する行（全項目を通しで数えた表示行の番号）。
     pub fn top(&self, pane: Pane) -> usize {
-        let scroll = self.scrolls[pane.index()];
-        let max_top = self.len(pane).saturating_sub(scroll.height);
+        let scroll = &self.scrolls[pane.index()];
+        let max_top = self.max_top(pane);
         match scroll.top {
-            Some(top) => top.min(max_top),
+            Some(top) => scroll.row_at(top).min(max_top),
             None if pane.follows_bottom() => max_top,
             None => 0,
         }
@@ -235,14 +295,13 @@ impl MonitorState {
     pub fn scroll_by(&mut self, delta: isize) {
         let pane = self.focus;
         let current = self.top(pane);
-        let max_top = self
-            .len(pane)
-            .saturating_sub(self.scrolls[pane.index()].height);
+        let max_top = self.max_top(pane);
         let next = current.saturating_add_signed(delta).min(max_top);
-        self.scrolls[pane.index()].top = if pane.follows_bottom() && next >= max_top {
+        let scroll = &mut self.scrolls[pane.index()];
+        scroll.top = if pane.follows_bottom() && next >= max_top {
             None
         } else {
-            Some(next)
+            Some(scroll.position_at(next))
         };
     }
 
@@ -256,13 +315,6 @@ impl MonitorState {
     /// フォーカス中の欄を最新への追従に戻す。
     pub fn follow_latest(&mut self) {
         self.scrolls[self.focus.index()].top = None;
-    }
-
-    /// 先頭から `evicted` 件消えたとき、スクロール中なら同じ内容が見え続けるよう位置をずらす。
-    fn shift_scroll(&mut self, pane: Pane, evicted: usize) {
-        if let Some(top) = &mut self.scrolls[pane.index()].top {
-            *top = top.saturating_sub(evicted);
-        }
     }
 }
 
@@ -519,6 +571,63 @@ pub(super) mod tests {
         assert_eq!(state.chats()[state.top(Pane::Chat)].text, "コメント3");
         state.apply(FeedMessage::Chat(chat(6)));
         assert_eq!(state.chats()[state.top(Pane::Chat)].text, "コメント3");
+    }
+
+    #[test]
+    fn positions_count_wrapped_rows() {
+        let mut state = MonitorState::new(100);
+        state.set_viewport(Pane::Chat, 3);
+        state.apply(snapshot_with_chats(1..=4));
+        state.set_item_rows(Pane::Chat, vec![1, 5, 1, 2]);
+        // 全 9 行の末尾 3 行
+        assert_eq!(state.top(Pane::Chat), 6);
+        state.scroll_by(-1);
+        assert_eq!(state.top(Pane::Chat), 5);
+        state.scroll_by(-100);
+        assert_eq!(state.top(Pane::Chat), 0);
+        state.scroll_by(6);
+        assert_eq!(state.top(Pane::Chat), 6);
+        assert!(!state.is_scrolled(Pane::Chat));
+    }
+
+    #[test]
+    fn scrolled_view_keeps_the_same_row_when_wrapped_items_are_dropped() {
+        let mut state = MonitorState::new(4);
+        state.set_viewport(Pane::Chat, 2);
+        state.apply(snapshot_with_chats(1..=4));
+        state.set_item_rows(Pane::Chat, vec![3, 4, 1, 3]);
+        state.scroll_by(-4);
+        assert_eq!(state.top(Pane::Chat), 5); // コメント2 の 3 行目
+        state.apply(FeedMessage::Chat(chat(5)));
+        state.set_item_rows(Pane::Chat, vec![4, 1, 3, 2]);
+        assert_eq!(state.top(Pane::Chat), 2);
+    }
+
+    #[test]
+    fn scrolled_view_moves_to_the_oldest_row_when_its_item_is_dropped() {
+        let mut state = MonitorState::new(3);
+        state.set_viewport(Pane::Chat, 2);
+        state.apply(snapshot_with_chats(1..=3));
+        state.set_item_rows(Pane::Chat, vec![3, 3, 3]);
+        state.scroll_by(-5);
+        assert_eq!(state.top(Pane::Chat), 2); // コメント1 の 3 行目
+        state.apply(FeedMessage::Chat(chat(4)));
+        assert_eq!(state.top(Pane::Chat), 0);
+        assert!(state.is_scrolled(Pane::Chat));
+    }
+
+    #[test]
+    fn scrolled_view_stays_on_the_same_item_when_rows_change_by_resizing() {
+        let mut state = MonitorState::new(100);
+        state.set_viewport(Pane::Chat, 2);
+        state.apply(snapshot_with_chats(1..=4));
+        state.set_item_rows(Pane::Chat, vec![3, 4, 3, 3]);
+        state.scroll_by(-5);
+        // コメント2 の 4 行目
+        assert_eq!(state.top(Pane::Chat), 6);
+        // 幅が広がって コメント2 は 2 行になった。その最終行を指す
+        state.set_item_rows(Pane::Chat, vec![2, 2, 2, 2]);
+        assert_eq!(state.top(Pane::Chat), 3);
     }
 
     #[test]
